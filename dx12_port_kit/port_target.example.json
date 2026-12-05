@@ -1,0 +1,26 @@
+{
+  "expected_pe_sha256": null,
+  "rva_prefix": "__x64m_rva_",
+  "symbol_prefix": "w64_sub_",
+  "winmain_rva": null,
+  "xmem_allocation_hooks_rva": null,
+  "crt_init_tables": {
+    "xia_rva": 0,
+    "xiz_rva": 0,
+    "xca_rva": 0,
+    "xcz_rva": 0,
+    "init_thread_epoch_rva": 0,
+    "init_thread_tls_offset": 4,
+    "security_cookie_rva": 0
+  },
+  "crt_runtime_rvas": {
+    "chkstk": null,
+    "init_thread_header": null,
+    "init_thread_footer": null,
+    "dyn_tls_on_demand_init": null,
+    "atexit": null,
+    "security_check_cookie": null,
+    "xgame_runtime_init": null,
+    "xgame_runtime_uninit": null
+  }
+}

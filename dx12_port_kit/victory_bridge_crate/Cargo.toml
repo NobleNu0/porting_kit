@@ -1,0 +1,16 @@
+[package]
+name = "victory-bridge"
+description = "Stage 0 cdylib bridge exporting VIctory-Hydra HLE/GPU runtime symbols for x64port_native.exe."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "victory_bridge"
+crate-type = ["cdylib"]
+
+[dependencies]
+# Drop this folder into <VIctory-Hydra>/crates/victory-bridge and add
+# "crates/victory-bridge" to workspace.members in <VIctory-Hydra>/Cargo.toml.
+victory-hle = { path = "../victory-hle" }

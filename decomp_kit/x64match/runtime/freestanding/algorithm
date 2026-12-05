@@ -1,0 +1,17 @@
+#pragma once
+namespace std {
+template <class T>
+constexpr const T& min(const T& a, const T& b) noexcept { return (b < a) ? b : a; }
+template <class T>
+constexpr const T& max(const T& a, const T& b) noexcept { return (a < b) ? b : a; }
+template <class T>
+constexpr const T& clamp(const T& v, const T& lo, const T& hi) noexcept {
+    return (v < lo) ? lo : ((hi < v) ? hi : v);
+}
+template <class T>
+constexpr void swap(T& a, T& b) noexcept {
+    T tmp = static_cast<T&&>(a);
+    a = static_cast<T&&>(b);
+    b = static_cast<T&&>(tmp);
+}
+}  // namespace std

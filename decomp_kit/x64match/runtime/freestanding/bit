@@ -1,0 +1,22 @@
+#pragma once
+#include <stdint.h>
+namespace std {
+template <class To, class From>
+constexpr To bit_cast(const From& src) noexcept {
+    return __builtin_bit_cast(To, src);
+}
+inline int countr_zero(uint32_t x) noexcept { return x ? __builtin_ctz(x) : 32; }
+inline int countr_zero(uint64_t x) noexcept { return x ? __builtin_ctzll(x) : 64; }
+inline int countl_zero(uint32_t x) noexcept { return x ? __builtin_clz(x) : 32; }
+inline int countl_zero(uint64_t x) noexcept { return x ? __builtin_clzll(x) : 64; }
+inline int popcount(uint32_t x) noexcept { return __builtin_popcount(x); }
+inline int popcount(uint64_t x) noexcept { return __builtin_popcountll(x); }
+inline uint32_t rotl(uint32_t x, int s) noexcept {
+    unsigned int r = static_cast<unsigned int>(s) & 31u;
+    return r ? ((x << r) | (x >> (32u - r))) : x;
+}
+inline uint32_t rotr(uint32_t x, int s) noexcept {
+    unsigned int r = static_cast<unsigned int>(s) & 31u;
+    return r ? ((x >> r) | (x << (32u - r))) : x;
+}
+}  // namespace std

@@ -1,0 +1,33 @@
+# Compiled artifacts & target binaries
+*.exe
+*.dll
+*.lib
+*.a
+*.so
+*.dylib
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.bin
+!dx12_port_kit/rust/crates/victory-formats/src/bcpack-tables.bin
+*.dxil
+*.dxbc
+*.sqlite
+*.sqlite-*
+*.db
+
+# Build & generated directories
+generated/
+build/
+target/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+target.json
+port_target.json

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "x64match"
+version = "0.1.0"
+description = "Binary-agnostic Win64 x86-64 function matching, CFG lifting, concolic synthesis, SMT equivalence, and mutation-testing toolkit"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "capstone>=5.0.0",
+    "z3-solver>=4.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+]
+
+[project.scripts]
+x64match = "x64match.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["x64match*"]
+
+[tool.setuptools.package-data]
+x64match = [
+    "sandbox/*.cpp",
+    "runtime/freestanding/*",
+    "runtime/include/x64match/*.hpp",
+]

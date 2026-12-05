@@ -1,0 +1,22 @@
+#pragma once
+#include <stddef.h>
+namespace std {
+using ::size_t;
+inline void* memcpy(void* dst, const void* src, size_t n) noexcept {
+    return __builtin_memcpy(dst, src, n);
+}
+inline void* memmove(void* dst, const void* src, size_t n) noexcept {
+    return __builtin_memmove(dst, src, n);
+}
+inline void* memset(void* dst, int ch, size_t n) noexcept {
+    return __builtin_memset(dst, ch, n);
+}
+inline int memcmp(const void* a, const void* b, size_t n) noexcept {
+    return __builtin_memcmp(a, b, n);
+}
+inline size_t strlen(const char* s) noexcept {
+    size_t n = 0;
+    while (s[n] != '\0') ++n;
+    return n;
+}
+}  // namespace std

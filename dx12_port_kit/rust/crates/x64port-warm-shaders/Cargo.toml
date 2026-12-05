@@ -1,0 +1,16 @@
+[package]
+name = "x64port-warm-shaders"
+description = "Offline parallel Xbox FSSM/FSPX -> SM 6.6 DXIL shader translator & BLAKE3 cache builder for RTX 5070 Ti."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+x64port-assets = { path = "../x64port-assets" }
+victory-shader.workspace = true
+
+[lints]
+workspace = true

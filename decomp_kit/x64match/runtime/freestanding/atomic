@@ -1,0 +1,70 @@
+#pragma once
+#include <cstdint>
+
+namespace std {
+enum class memory_order : int {
+    relaxed = __ATOMIC_RELAXED,
+    consume = __ATOMIC_CONSUME,
+    acquire = __ATOMIC_ACQUIRE,
+    release = __ATOMIC_RELEASE,
+    acq_rel = __ATOMIC_ACQ_REL,
+    seq_cst = __ATOMIC_SEQ_CST,
+};
+inline constexpr memory_order memory_order_relaxed = memory_order::relaxed;
+inline constexpr memory_order memory_order_consume = memory_order::consume;
+inline constexpr memory_order memory_order_acquire = memory_order::acquire;
+inline constexpr memory_order memory_order_release = memory_order::release;
+inline constexpr memory_order memory_order_acq_rel = memory_order::acq_rel;
+inline constexpr memory_order memory_order_seq_cst = memory_order::seq_cst;
+
+template <class T>
+class atomic {
+    T v_{};
+public:
+    atomic() noexcept = default;
+    constexpr atomic(T v) noexcept : v_(v) {}
+    T load(memory_order mo = memory_order::seq_cst) const noexcept {
+        return __atomic_load_n(&v_, static_cast<int>(mo));
+    }
+    void store(T desired, memory_order mo = memory_order::seq_cst) noexcept {
+        __atomic_store_n(&v_, desired, static_cast<int>(mo));
+    }
+    T exchange(T desired, memory_order mo = memory_order::seq_cst) noexcept {
+        return __atomic_exchange_n(&v_, desired, static_cast<int>(mo));
+    }
+    bool compare_exchange_strong(T& expected, T desired,
+                                 memory_order succ = memory_order::seq_cst,
+                                 memory_order fail = memory_order::seq_cst) noexcept {
+        return __atomic_compare_exchange_n(&v_, &expected, desired, false,
+                                           static_cast<int>(succ), static_cast<int>(fail));
+    }
+    T fetch_add(T arg, memory_order mo = memory_order::seq_cst) noexcept {
+        return __atomic_fetch_add(&v_, arg, static_cast<int>(mo));
+    }
+    T fetch_sub(T arg, memory_order mo = memory_order::seq_cst) noexcept {
+        return __atomic_fetch_sub(&v_, arg, static_cast<int>(mo));
+    }
+};
+
+template <class T>
+class atomic_ref {
+    T& ref_;
+public:
+    explicit atomic_ref(T& r) noexcept : ref_(r) {}
+    T load(memory_order mo = memory_order::seq_cst) const noexcept {
+        return __atomic_load_n(&ref_, static_cast<int>(mo));
+    }
+    void store(T desired, memory_order mo = memory_order::seq_cst) const noexcept {
+        __atomic_store_n(&ref_, desired, static_cast<int>(mo));
+    }
+    bool compare_exchange_strong(T& expected, T desired,
+                                 memory_order succ = memory_order::seq_cst,
+                                 memory_order fail = memory_order::seq_cst) const noexcept {
+        return __atomic_compare_exchange_n(&ref_, &expected, desired, false,
+                                           static_cast<int>(succ), static_cast<int>(fail));
+    }
+    T fetch_add(T arg, memory_order mo = memory_order::seq_cst) const noexcept {
+        return __atomic_fetch_add(&ref_, arg, static_cast<int>(mo));
+    }
+};
+}  // namespace std

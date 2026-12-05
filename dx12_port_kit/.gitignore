@@ -1,0 +1,17 @@
+# Build outputs
+build/
+rust/target/
+
+# Generated binaries & PE-derived artifacts (re-generate via tools/gen_link_artifacts.py)
+generated/
+port_target.json
+
+# Never commit retail binaries, assets, or vendor SDK DLLs
+*.exe
+*.dll
+*.pdb
+*.bin
+!rust/crates/victory-formats/src/bcpack-tables.bin
+D3D12/
+port_data/
+port_cache/
