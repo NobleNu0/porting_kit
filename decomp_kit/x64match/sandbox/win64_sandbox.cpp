@@ -25,13 +25,15 @@
 #endif
 static inline void sys_icache_invalidate(void*, size_t) noexcept {}
 #else
-#error "Unsupported POSIX target for win64_sandbox_v4"
+#error "Unsupported POSIX target for win64_sandbox_v5"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1371,6 +1373,8 @@ struct GuestRunCapture {
     uint64_t fault_rip = 0;
     std::vector<std::string> read_hexes;
     std::vector<WriteDiffRun> dirty_runs;
+    std::map<uint64_t, std::vector<uint8_t>> dirty_page_final;
+    std::map<uint64_t, std::vector<uint8_t>> dirty_page_init;
     std::vector<MockTraceEntry> calls;
 };
 
@@ -1424,7 +1428,8 @@ GuestRunCapture RunSingleGuestCall(
     const std::vector<std::pair<uint64_t, size_t>>& reads,
     uint32_t timeout_ms,
     const std::vector<uint32_t>* prepatched_mocks = nullptr,
-    bool preapplied_writes = false
+    bool preapplied_writes = false,
+    bool capture_dirty_pages = false
 ) {
     // Prepare guest stack shadow space (zero 64 KiB below RSP + 2 KiB above) + stack args
     std::memset(reinterpret_cast<void*>(st.guest_rsp_init - 0x40000ULL), 0, 0x40800ULL);
@@ -1500,6 +1505,17 @@ GuestRunCapture RunSingleGuestCall(
 
     GuestRunCapture cap{};
     cap.dirty_runs = CollectDirtyWriteRuns();
+    if (capture_dirty_pages) {
+        for (size_t i = 0; i < g_dirty_count; ++i) {
+            const uint64_t pg = g_dirty_pages[i].page_addr;
+            if (pg >= g_guest_stack_base && pg < g_guest_stack_base + kGuestStackSize) continue;
+            const uint8_t* cur = reinterpret_cast<const uint8_t*>(pg);
+            const uint8_t* old = g_dirty_pages[i].saved;
+            if (std::memcmp(cur, old, kPageSize) == 0) continue;
+            cap.dirty_page_final[pg].assign(cur, cur + kPageSize);
+            cap.dirty_page_init[pg].assign(old, old + kPageSize);
+        }
+    }
     cap.read_hexes.reserve(reads.size());
     for (const auto& [rva, rlen] : reads) {
         cap.read_hexes.push_back(HexEncode(reinterpret_cast<const uint8_t*>(rva), rlen));
@@ -1716,7 +1732,8 @@ void ExecuteAndCompareDiffPair(
     uint32_t timeout_ms,
     bool stack_reloc,
     uint64_t orig_local_hi_delta,
-    size_t max_snap_bytes
+    size_t max_snap_bytes,
+    bool reloc_dirty_mem = false
 ) {
     const auto active_mocks = ApplyMockPatches(mock_specs);
     const SavedWriteBatch write_batch = ApplyTempWritesBatch(write_specs);
@@ -1751,7 +1768,7 @@ void ExecuteAndCompareDiffPair(
         }
     }
     const GuestRunCapture ores = RunSingleGuestCall(
-        st_orig, stack_args, write_specs, mock_specs, reads, timeout_ms, &active_mocks, true
+        st_orig, stack_args, write_specs, mock_specs, reads, timeout_ms, &active_mocks, true, reloc_dirty_mem
     );
     for (auto it = chkstk_patches.rbegin(); it != chkstk_patches.rend(); ++it) {
         UnpatchTextJump(it->va, it->saved);
@@ -1765,7 +1782,7 @@ void ExecuteAndCompareDiffPair(
         g_snap_max_bytes = 0;
     }
     const GuestRunCapture cres = RunSingleGuestCall(
-        st_cand, stack_args, write_specs, mock_specs, reads, timeout_ms, &active_mocks, true
+        st_cand, stack_args, write_specs, mock_specs, reads, timeout_ms, &active_mocks, true, reloc_dirty_mem
     );
 
     g_snap_local_hi = 0;
@@ -1843,7 +1860,11 @@ void ExecuteAndCompareDiffPair(
         }
     }
 
-    if (ok) {
+    bool has_stk_delta = false;
+    int64_t stk_delta = 0;
+    std::set<int64_t> extra_stk_deltas;
+
+    if (!reloc_dirty_mem && ok) {
         if (ores.dirty_runs.size() != cres.dirty_runs.size()) {
             ok = false; reason = "write_set_count";
             detail << "orig_runs=" << ores.dirty_runs.size() << " cand_runs=" << cres.dirty_runs.size();
@@ -1871,8 +1892,6 @@ void ExecuteAndCompareDiffPair(
             for (const auto& ms : mock_specs) {
                 arity[ms.target_va] = {ms.n_int_args, ms.n_xmm_args};
             }
-            bool has_stk_delta = false;
-            int64_t stk_delta = 0;
             int64_t stk_rel_delta = 0;
             uint64_t first_o_caller_rsp = 0;
             uint64_t first_c_caller_rsp = 0;
@@ -1971,6 +1990,7 @@ void ExecuteAndCompareDiffPair(
                                     }
                                 }
                             }
+                            if (depth_changed) { extra_stk_deltas.insert(d); }
                             if (!StackSnapsRelocEqual(
                                     oc.stack_snaps[a],
                                     cc.stack_snaps[a],
@@ -2035,6 +2055,70 @@ void ExecuteAndCompareDiffPair(
                 }
                 if (!ok) break;
             }
+        }
+    }
+
+    if (reloc_dirty_mem && ok) {
+        std::set<uint64_t> dirty_pages;
+        for (const auto& kv : ores.dirty_page_final) dirty_pages.insert(kv.first);
+        for (const auto& kv : cres.dirty_page_final) dirty_pages.insert(kv.first);
+        for (uint64_t va_page : dirty_pages) {
+            const auto* op = ores.dirty_page_final.count(va_page)
+                ? &ores.dirty_page_final.at(va_page)
+                : &cres.dirty_page_init.at(va_page);
+            const auto* cp = cres.dirty_page_final.count(va_page)
+                ? &cres.dirty_page_final.at(va_page)
+                : &ores.dirty_page_init.at(va_page);
+            size_t i = 0;
+            size_t last_end = 0;
+            while (i < kPageSize) {
+                if ((*op)[i] == (*cp)[i]) {
+                    ++i;
+                    continue;
+                }
+                bool matched = false;
+                const size_t min_p = std::max(last_end, (i >= 7) ? (i - 7) : size_t(0));
+                const size_t max_p = std::min(size_t(kPageSize - 8), i);
+                const size_t aligned_p = i & ~size_t(7);
+                std::vector<size_t> cand_ps;
+                if (aligned_p >= min_p && aligned_p <= max_p) {
+                    cand_ps.push_back(aligned_p);
+                }
+                for (size_t p = min_p; p <= max_p; ++p) {
+                    if (p != aligned_p) cand_ps.push_back(p);
+                }
+                for (size_t p : cand_ps) {
+                    bool prefix_eq = true;
+                    for (size_t k = p; k < i; ++k) {
+                        if ((*op)[k] != (*cp)[k]) { prefix_eq = false; break; }
+                    }
+                    if (!prefix_eq) continue;
+                    uint64_t ow = 0, cw = 0;
+                    std::memcpy(&ow, op->data() + p, 8);
+                    std::memcpy(&cw, cp->data() + p, 8);
+                    const bool o_stk = (g_guest_stack_base + kPageSize <= ow && ow < st_orig.guest_rsp_init);
+                    const bool c_stk = (g_guest_stack_base + kPageSize <= cw && cw < st_cand.guest_rsp_init);
+                    if (!o_stk || !c_stk) continue;
+                    const int64_t wd = static_cast<int64_t>(cw) - static_cast<int64_t>(ow);
+                    const bool delta_ok = (!has_stk_delta) || (wd == stk_delta) || (extra_stk_deltas.count(wd) > 0);
+                    if (!delta_ok) continue;
+                    if (!has_stk_delta) {
+                        has_stk_delta = true;
+                        stk_delta = wd;
+                    }
+                    last_end = p + 8;
+                    i = p + 8;
+                    matched = true;
+                    break;
+                }
+                if (!matched) {
+                    ok = false;
+                    reason = "write_set_diff";
+                    detail << "page=0x" << std::hex << va_page << " off=0x" << i;
+                    break;
+                }
+            }
+            if (!ok) break;
         }
     }
 
@@ -2237,12 +2321,14 @@ int main(int argc, char** argv) {
                           << "\",\"" << HexEncode(c.xmm3.data(), 16) << "\"]";
             }
             std::cout << "]}\n" << std::dec << std::flush;
-        } else if (cmd == "DIFF_PAIR" || cmd == "DIFF_PAIR_STK") {
-            // DIFF_PAIR     <orig_va_hex> <cand_va_hex> <ret_kind> <timeout_ms> <mxcsr_or_hex> <mxcsr_clear_hex>
-            //               <n_stack> <n_writes> <n_mocks>
-            // DIFF_PAIR_STK <orig_va_hex> <cand_va_hex> <ret_kind> <timeout_ms> <mxcsr_or_hex> <mxcsr_clear_hex>
-            //               <orig_local_hi_delta> <max_snap_bytes> <n_stack> <n_writes> <n_mocks>
-            const bool stack_reloc = (cmd == "DIFF_PAIR_STK");
+        } else if (cmd == "DIFF_PAIR" || cmd == "DIFF_PAIR_STK" || cmd == "DIFF_PAIR_STK_MEM") {
+            // DIFF_PAIR         <orig_va_hex> <cand_va_hex> <ret_kind> <timeout_ms> <mxcsr_or_hex> <mxcsr_clear_hex>
+            //                   <n_stack> <n_writes> <n_mocks>
+            // DIFF_PAIR_STK     <orig_va_hex> <cand_va_hex> <ret_kind> <timeout_ms> <mxcsr_or_hex> <mxcsr_clear_hex>
+            //                   <orig_local_hi_delta> <max_snap_bytes> <n_stack> <n_writes> <n_mocks>
+            // DIFF_PAIR_STK_MEM same args as DIFF_PAIR_STK; also relocates stack pointers in dirty heap/global memory
+            const bool reloc_dirty_mem = (cmd == "DIFF_PAIR_STK_MEM");
+            const bool stack_reloc = (cmd == "DIFF_PAIR_STK" || reloc_dirty_mem);
             std::string orig_hex, cand_hex, ret_kind, mx_or_hex, mx_clr_hex;
             uint32_t timeout_ms = 250;
             uint64_t orig_local_hi_delta = 8;
@@ -2272,7 +2358,7 @@ int main(int argc, char** argv) {
 
             ExecuteAndCompareDiffPair(
                 st_orig, st_cand, ret_kind, stack_args, write_specs, mock_specs, reads,
-                timeout_ms, stack_reloc, orig_local_hi_delta, max_snap_bytes
+                timeout_ms, stack_reloc, orig_local_hi_delta, max_snap_bytes, reloc_dirty_mem
             );
         }
     next_cmd:

@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> None:
     pl.add_argument("--config", type=Path, help="Path to target.json")
     pl.add_argument("--pe", type=Path)
     pl.add_argument("--db", type=Path)
-    pl.add_argument("--engine", choices=("diff_win64", "smt_bin_equiv", "diff_v22", "smt_v13"), default="diff_win64")
+    pl.add_argument("--engine", choices=("diff_win64", "smt_bin_equiv", "diff_v22", "diff_v34", "smt_v13"), default="diff_win64")
     pl.add_argument("--min-size", type=int, default=1)
     pl.add_argument("--max-size", type=int, default=16384)
     pl.add_argument("--rva-min", type=lambda s: int(s, 0), default=0)
@@ -71,6 +71,7 @@ def main(argv: list[str] | None = None) -> None:
     pl.add_argument("--manifest", type=Path, required=True)
     pl.add_argument("--cache-dir", type=Path, default=None)
     pl.add_argument("--exclude-manifests", type=Path, nargs="*", default=[])
+    pl.add_argument("--include-rvas-file", type=Path, default=None)
 
     # 3. verify
     pv = sub.add_parser("verify", help="Verify a lifted manifest via Win64 sandbox or Z3 SMT")
@@ -123,7 +124,7 @@ def main(argv: list[str] | None = None) -> None:
         cfg = _resolve_config(args)
         args.db = cfg.db_path
         eng = args.engine
-        if eng == "diff_win64":
+        if eng in ("diff_win64", "diff_v34"):
             args.engine = "diff_v22"
         elif eng == "smt_bin_equiv":
             args.engine = "smt_v13"

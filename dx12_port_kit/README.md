@@ -6,20 +6,21 @@ Pre-built, target-agnostic host scaffolding and asset pipeline for linking a ver
 
 ## Directory Layout
 
-- `tools/gen_link_artifacts.py` — Pure-stdlib Python 3 generator that reads any target Win64 PE32+ binary + `binary_index.sqlite` (`?mode=ro`) + optional `port_target.json` and emits `.portimg` COFF sections (`__x64m_rva_00000000`), startup `.text` trampolines, `/alternatename` linker aliases, OOS fail-soft stubs, IAT/TLS metadata, `crt_init_tables.inc`, and `port_image_data.bin`.
-- `port_target.example.json` — Template configuration for target-binary CRT initializer ranges, helper RVAs, WinMain RVA, and optional PE SHA-256 verification.
+- `tools/gen_link_artifacts.py` — Pure-stdlib Python 3 generator that reads any target Win64 PE32+ binary + `binary_index.sqlite` (`?mode=ro`) + optional `port_target.json` and emits `.portimg` COFF sections (`__x64m_rva_00000000`), preloaded `.text` segments (`FF 25` thunks, `msvc_static`, ABI-mismatch & truncated-leaf fallbacks), startup `.text` trampolines, `/alternatename` linker aliases, OOS fail-soft stubs, IAT/TLS metadata, `crt_init_tables.inc`, and `port_image_data.bin`.
+- `tools/gen_vcall_aliases.py` — Scans compiled `x64port_decomp_objs` COFF symbol tables and rewrites `port_func_aliases.rsp` with single-hop `/alternatename:` entries for `__vectorcall` (`@@<N>`) definitions and extern callers.
+- `port_target.example.json` — Template configuration for target-binary CRT initializer ranges, helper RVAs (including `guard_dispatch_icall_nop`), `extra_text_fallback_rvas`, WinMain RVA, and optional PE SHA-256 verification.
 - `rust/` — Self-contained Rust workspace (`GPL-3.0-or-later`; excludes `GPL-2.0-only` console instruction trapping code):
   - `crates/victory-formats` — MIT Mesa `AddrLib` `Gfx10Lib`, BCPack BC1/3/4/5/6H/7, XMA2.
   - `crates/victory-shader` — Xbox `FSSM`/`FSPX` -> SM 6.6 DXIL compiler with Wave32 dual-lane lowering and `rect_list_gs`.
-  - `crates/x64port-assets` — C-ABI library (`include/x64port_assets.h`) exposing shader translation, `rect_list_gs`, BCPack, Mesa AddrLib layouts/detiling + GPU `DetileParams`, and XMA2.
-  - `crates/x64port-warm-shaders` — Multi-threaded offline shader pre-translator & BLAKE3 cache builder.
+  - `crates/x64port-assets` — C-ABI library (`include/x64port_assets.h`) exposing shader translation, `dxil.dll` validation (`x64port_validate_dxil`), `rect_list_gs`, BCPack, `zlib-rs` inflate (`x64port_zlib_decompress`), Mesa AddrLib layouts/detiling/tiling (`x64port_tex_tile_cpu`, `x64port_tex_mip_layout`, `x64port_tex_suggest_swizzle`) + GPU `DetileParams`, and XMA2.
+  - `crates/x64port-warm-shaders` — Multi-threaded offline shader pre-translator for loose shader files and `SGD5` (`.rpf`/`.sgd5`) shader archives, optional `--validate` (`dxil.dll`), and BLAKE3 cache builder.
 - `victory_bridge_crate/` — Stage 0 drop-in `cdylib` (`victory_bridge.dll`) for `<VIctory-Hydra>/crates/victory-bridge`.
 - `include/` — `x64port.hpp`, `x64port_assets.h`, `x64port_xbox_formats.hpp`, `x64port_dx12_hal.hpp`.
-- `src/host/` — `entry.cpp` (dynamic Agility SDK `D3D12SDKVersion` matcher + MXCSR FTZ/DAZ + `x64port_target_winmain`), `image_loader.cpp` (startup `.portimg` + trampoline + `DIR64` relocs + IAT + native PE TLS + `CreateThread` FTZ/DAZ wrapper), `msvc_crt_runtime.cpp` + `crt_asm.s` (`__chkstk`, `_Init_thread_header`/`footer`, `atexit`, `XGameRuntimeInitialize`).
+- `src/host/` — `entry.cpp` (VEH/UEF crash diagnostics, dynamic Agility SDK `D3D12SDKVersion` matcher, MXCSR FTZ/DAZ, `x64port_target_winmain`), `image_loader.cpp` (startup `.portimg` + preloaded `.text` + trampoline + `DIR64` relocs + IAT + `.CRT$XLB` PE TLS callback + `CreateThread` FTZ/DAZ wrapper), `msvc_crt_runtime.cpp` + `crt_asm.s` (`__chkstk`, `_guard_dispatch_icall_nop`, `_Init_thread_header`/`footer`, `atexit`, `XGameRuntimeInitialize`).
 - `src/stubs/` — Standalone `bink2_stub.cpp` (all 23 `Bink2Scarlett.dll` exports + `#ifdef X64PORT_ENABLE_FFMPEG`) and `bvh_builder_stub.cpp` (all 7 mangled `XboxBvhBuilder.dll` exports + conservative 256 B-aligned `GetPrebuildInfo`).
 - `src/dx12/` — Native PC D3D12 HAL (`dx12_device.cpp`), `ffx_api` v2 -> Streamline DLSS / PC FSR dispatcher (`dx12_upscaler.cpp`), and SM 6.6 GPU compute detile shader (`dx12_detile_cs.hlsl`).
-- `tests/test_host_prep.cpp` & `tests/test_gen_link_artifacts.py` — Cross-platform host FFI & synthetic-PE artifact-generator verification suites.
-- `scripts/build_win64.ps1` — One-command Windows x64 Clang + Ninja + `lld-link` bootstrap script.
+- `tests/test_host_prep.cpp`, `tests/test_gen_link_artifacts.py`, & `tests/test_gen_vcall_aliases.py` — Cross-platform host FFI, synthetic-PE artifact generator, and synthetic-COFF `__vectorcall` alias verification suites.
+- `scripts/build_win64.ps1` — One-command two-stage Windows x64 Clang + Ninja + `lld-link` bootstrap script (`x64port_decomp_objs` -> `gen_vcall_aliases.py` -> `x64port_native.exe`).
 
 ## Quickstart on Windows x64
 

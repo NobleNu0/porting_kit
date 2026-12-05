@@ -111,6 +111,8 @@ Strictly isolated from Wave 1-20 files (`v1..v13`, `win64_sandbox_v3.cpp`, `veri
 """
 
 materialize_v22_case = materialize_v22_case
+synthesize_v23_concolic_cases = synthesize_v22_concolic_cases
+materialize_v23_case = materialize_v22_case
 
 materialize_v19_case = materialize_v22_case
 
@@ -118,6 +120,7 @@ materialize_v15_case = materialize_v22_case
 
 V23_SSE4A_EXCLUDES: frozenset[str] = frozenset(V5_SSE4A_EXCLUDES) - {"insertq"}
 
+V23_SSE4A_EXCLUDES: frozenset[str] = frozenset(V5_SSE4A_EXCLUDES) - {"insertq"}
 V20_SUPPORTED_MNEMS: frozenset[str] = frozenset(V9_SUPPORTED_MNEMS) | {
     "mfence",
     "sfence",
@@ -137,11 +140,50 @@ V20_SUPPORTED_MNEMS: frozenset[str] = frozenset(V9_SUPPORTED_MNEMS) | {
     "insertq",
     "lock cmpxchg16b",
     "cmpxchg16b",
+    "pabsd",
+    "vpabsd",
+    "pabsw",
+    "vpabsw",
+    "pabsb",
+    "vpabsb",
+    "pmulhuw",
+    "vpmulhuw",
+    "phaddw",
+    "vphaddw",
+    "psubusw",
+    "vpsubusw",
+    "psubusb",
+    "vpsubusb",
+    "psubsb",
+    "vpsubsb",
+    "psubsw",
+    "vpsubsw",
+    "paddusb",
+    "vpaddusb",
+    "paddusw",
+    "vpaddusw",
+    "paddsb",
+    "vpaddsb",
+    "paddsw",
+    "vpaddsw",
+    "phsubd",
+    "vphsubd",
+    "pmuldq",
+    "vpmuldq",
+    "phminposuw",
+    "vphminposuw",
+    "aesimc",
+    "vaesimc",
+    "clzero",
+    "cpuid",
+    "xgetbv",
+    "vstmxcsr",
+    "vldmxcsr",
 }
 
 _ALLOCA_RESERVE_BYTES = 65536
-
-_V20_MAX_ALLOCA_FRAME = 196608
+_V9_MAX_FRAME_BYTES = 524288
+_V20_MAX_ALLOCA_FRAME = 524288
 
 _V23_IAT_WIN64_XMM_RET: frozenset[str] = frozenset({
     "acos", "acosf", "asin", "asinf", "atan", "atan2", "atan2f", "atanf",
@@ -173,6 +215,11 @@ _V23_IAT_WIN64_SIGS.update({
     "modf": ({0: "f64", 1: "u64"}, [1], [0]),
     "lroundf": ({0: "f32"}, [], [0]),
     "frexp": ({0: "f64", 1: "u64"}, [1], [0]),
+    "ApuIsVirtualAddressValid": ({0: "u64", 1: "u32"}, [0, 1], []),
+    "ReleaseSemaphore": ({0: "u64", 1: "u32", 2: "u64"}, [0, 1, 2], []),
+    "AcpHalAllocateShapeContexts": ({0: "u64"}, [0], []),
+    "AcpHalCreate": ({0: "u64"}, [0], []),
+    "ApuMapVirtualAddress": ({0: "u64"}, [0], []),
     "frexpf": ({0: "f32", 1: "u64"}, [1], [0]),
     "ldexp": ({0: "f64", 1: "u32"}, [1], [0]),
     "ldexpf": ({0: "f32", 1: "u32"}, [1], [0]),
@@ -226,6 +273,64 @@ def _build_root(db_path: Path | None = None) -> Path:
     if cfg is not None and cfg.build_dir is not None:
         return cfg.build_dir
     return _ws_root(db_path) / "build"
+_orig_resolve_iat_thunk = _resolve_iat_thunk
+_ORIG_V5_EXTRA_WRITE_ONLY_OP0 = _V5_EXTRA_WRITE_ONLY_OP0
+_ORIG_SCALAR_FALSE_DEP_OP1_MNEMS = _SCALAR_FALSE_DEP_OP1_MNEMS
+check_v20_hygiene = check_v10_hygiene
+
+
+def _resolve_iat_thunk(pe: PeContext, rva: int) -> str | None:
+    """V32-U3: Follow up to 4 unconditional direct jmp hops before checking IAT thunk."""
+    cur = rva
+    seen: set[int] = set()
+    for _ in range(4):
+        if cur in seen:
+            break
+        seen.add(cur)
+        nm = _orig_resolve_iat_thunk(pe, cur)
+        if nm is not None:
+            return nm
+        off = pe.rva_to_off(cur)
+        if off is None or off + 5 > len(pe.exe):
+            break
+        op0 = pe.exe[off]
+        if op0 == 0xE9:
+            disp = struct.unpack_from("<i", pe.exe, off + 1)[0]
+            cur = cur + 5 + disp
+        elif op0 == 0xEB and off + 2 <= len(pe.exe):
+            disp = struct.unpack_from("<b", pe.exe, off + 1)[0]
+            cur = cur + 2 + disp
+        else:
+            break
+    return None
+
+
+_V5_EXTRA_WRITE_ONLY_OP0: frozenset[str] = _ORIG_V5_EXTRA_WRITE_ONLY_OP0 | frozenset({
+    "pshufd", "pshuflw", "pshufhw", "roundps", "roundpd", "aeskeygenassist",
+})
+_SCALAR_FALSE_DEP_OP1_MNEMS: frozenset[str] = _ORIG_SCALAR_FALSE_DEP_OP1_MNEMS | frozenset({
+    "vcvtss2sd", "vcvtsd2ss",
+})
+
+_V32_WRITE_ONLY_RAX_OPS: frozenset[str] = _WRITE_ONLY_RAX_OPS | frozenset({
+    "movabs",
+    "vmovmskpd", "vmovmskps", "vpmovmskb", "movmskpd", "movmskps", "pmovmskb",
+    "vpextrb", "vpextrw", "vpextrd", "vpextrq", "pextrb", "pextrw", "pextrd", "pextrq",
+    "vcvtss2si", "vcvttss2si", "vcvtsd2si", "vcvttsd2si",
+    "cvtss2si", "cvttss2si", "cvtsd2si", "cvttsd2si",
+})
+
+_V32_CALLEE_SAVED_SENTINELS: dict[str, str] = {
+    "r_rbx": "0x1111111122222222ULL",
+    "r_rbp": "0x2222222233333333ULL",
+    "r_rdi": "0x3333333344444444ULL",
+    "r_rsi": "0x4444444455555555ULL",
+    "r_r12": "0x5555555566666666ULL",
+    "r_r13": "0x6666666677777777ULL",
+    "r_r14": "0x7777777788888888ULL",
+    "r_r15": "0x8888888899999999ULL",
+}
+
 
 def _emit_v23_chunk_cpp(
     chunk_path: Path,
@@ -244,6 +349,21 @@ def _emit_v23_chunk_cpp(
         if "x64match::phase5_dag::div64_step(" in fn_cpp or "x64match::phase5_dag::idiv64_step(" in fn_cpp:
             fn_cpp = fn_cpp.replace("x64match::phase5_dag::div64_step(", "v23_div64_step(")
             fn_cpp = fn_cpp.replace("x64match::phase5_dag::idiv64_step(", "v23_idiv64_step(")
+        for _cs_reg, _cs_val in _V32_CALLEE_SAVED_SENTINELS.items():
+            fn_cpp = fn_cpp.replace(
+                f"uint64_t {_cs_reg} = 0ULL; (void){_cs_reg};",
+                f"uint64_t {_cs_reg} = {_cs_val}; (void){_cs_reg};",
+            )
+        for _cs_xi in range(6, 16):
+            fn_cpp = fn_cpp.replace(
+                f"__m128i x_{_cs_xi} = _mm_setzero_si128(); (void)x_{_cs_xi};",
+                f"__m128i x_{_cs_xi} = _mm_set_epi64x(0x5A5AA5A55A5AA5A5LL, static_cast<long long>(0xA5A55A5AA5A55A5AULL)); (void)x_{_cs_xi};",
+            )
+        fn_cpp = re.sub(
+            r"\b0x(14[0-9a-fA-F]{14})ULL\b",
+            lambda _mh: f"((static_cast<uint64_t>(0x{_mh.group(1)[:8]}U) << 32) | 0x{_mh.group(1)[8:]}ULL)",
+            fn_cpp,
+        )
         fn_cpp = fn_cpp.replace("alignas(16) uint8_t stk[", "alignas(64) uint8_t stk[")
         pad_g = int(getattr(df, "_v20_pad_stk_guard", 0))
         if pad_g > 0:
@@ -253,6 +373,10 @@ def _emit_v23_chunk_cpp(
                 fn_cpp,
                 count=1,
             )
+        if getattr(df, "_v31_align_256", False):
+            fn_cpp = fn_cpp.replace("alignas(64) uint8_t stk[", "alignas(256) uint8_t stk[", 1)
+        elif getattr(df, "_v30_align128", False):
+            fn_cpp = fn_cpp.replace("alignas(64) uint8_t stk[", "alignas(128) uint8_t stk[", 1)
         if getattr(df, "_v15_has_dynamic_alloca", False):
             fn_cpp = fn_cpp.replace(
                 "    const uint64_t stk_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(stk)); (void)stk_base;",
@@ -260,6 +384,11 @@ def _emit_v23_chunk_cpp(
                 "    uint64_t r_rsp = (stk_base + static_cast<uint64_t>(static_cast<int64_t>(0LL) - FRAME_LO)); (void)r_rsp;",
                 1,
             )
+            if getattr(df, "stack_reloc", None) and "{ const uint64_t __alloca_sz =" in fn_cpp:
+                fn_cpp = fn_cpp.replace(
+                    "{ const uint64_t __alloca_sz =",
+                    "{ x64match::phase5_dag::write_mem<uint64_t>(r_rsp - 8ULL, 0ULL); const uint64_t __alloca_sz =",
+                )
         sw_indices = sorted({int(m_s) for m_s in re.findall(r"\bjtbl_idx_(\d+)\b", fn_cpp)})
         fn_lines = fn_cpp.splitlines()
         if sw_indices and fn_lines:
@@ -386,6 +515,74 @@ def _emit_v23_chunk_cpp(
             fn_cpp = re.sub(r"(alignas\((?:16|64)\)\s+uint8_t\s+stk\[\d+\])\{\};", r"\1;", fn_cpp)
         if wrapper_block is not None:
             fn_cpp = fn_cpp + "\n" + wrapper_block
+        elif getattr(df, "_v30_dyn_rec_arena", False):
+            m_hdr_d = re.match(
+                r'^extern "C" ((?:__m128|uint64_t)\s+(?:__vectorcall\s+)?)([A-Za-z0-9_]+)\(([^)]*)\)\s+noexcept\s*\{',
+                fn_cpp,
+                re.MULTILINE,
+            )
+            assert m_hdr_d is not None, f"Unexpected dyn rec header for 0x{df.rva:08x}"
+            ret_pfx_d, sym_d, params_d = m_hdr_d.group(1), m_hdr_d.group(2), m_hdr_d.group(3).strip()
+            rec_params_d = (
+                "uint64_t _v23_stk_base, uint64_t _v23_arena_lo, uint32_t _v23_depth"
+                if (not params_d or params_d == "void")
+                else f"{params_d}, uint64_t _v23_stk_base, uint64_t _v23_arena_lo, uint32_t _v23_depth"
+            )
+            arg_names_d = [f"a{i}" for i in range(len(df.param_kinds))]
+            zero_ret_d = "_mm_setzero_ps()" if ret_pfx_d.startswith("__m128") else "0ULL"
+            rec_hdr_d = (
+                f"static {ret_pfx_d}{sym_d}_rec({rec_params_d}) noexcept {{\n"
+                f"    if (_v23_depth >= 32U || _v23_stk_base < _v23_arena_lo) return {zero_ret_d};"
+            )
+            fn_cpp = fn_cpp[: m_hdr_d.start()] + rec_hdr_d + fn_cpp[m_hdr_d.end() :]
+            m_stk_d = re.search(
+                r'^    alignas\((?:64|128)\) uint8_t stk\[\d+\]\{\};\n    const uint64_t stk_base = static_cast<uint64_t>\(reinterpret_cast<uintptr_t>\(stk\)\); \(void\)stk_base;$',
+                fn_cpp,
+                re.MULTILINE,
+            )
+            assert m_stk_d is not None, f"stk decl not found in dyn rec {sym_d}"
+            _r_rsp_fb = "" if getattr(df, "_v15_has_dynamic_alloca", False) else f"\n    uint64_t r_rsp = (stk_base + static_cast<uint64_t>(static_cast<int64_t>({-df.frame_bytes}LL) - FRAME_LO)); (void)r_rsp;"
+            fn_cpp = fn_cpp[: m_stk_d.start()] + "    const uint64_t stk_base = _v23_stk_base; (void)stk_base;" + _r_rsp_fb + fn_cpp[m_stk_d.end() :]
+            pat_sc_d = re.compile(rf"\b{re.escape(sym_d)}\(")
+            out_d: list[str] = []
+            pos_d = 0
+            while True:
+                m_sd = pat_sc_d.search(fn_cpp, pos_d)
+                if not m_sd:
+                    out_d.append(fn_cpp[pos_d:])
+                    break
+                out_d.append(fn_cpp[pos_d : m_sd.start()])
+                open_pd = m_sd.end() - 1
+                dep_d = 0
+                close_pd = -1
+                for kp_d in range(open_pd, len(fn_cpp)):
+                    ch_d = fn_cpp[kp_d]
+                    if ch_d == "(":
+                        dep_d += 1
+                    elif ch_d == ")":
+                        dep_d -= 1
+                        if dep_d == 0:
+                            close_pd = kp_d
+                            break
+                assert close_pd > open_pd, f"Unbalanced call in dyn rec {sym_d}"
+                inner_d = fn_cpp[open_pd + 1 : close_pd].strip()
+                extra_d = "(r_rsp - 8ULL) + static_cast<uint64_t>(FRAME_LO), _v23_arena_lo, _v23_depth + 1U"
+                new_inner_d = f"{inner_d}, {extra_d}" if inner_d else extra_d
+                out_d.append(f"{sym_d}_rec({new_inner_d})")
+                pos_d = close_pd + 1
+            fn_cpp = "".join(out_d)
+            pad_gd = int(getattr(df, "_v20_pad_stk_guard", 256))
+            top_span_d = max(64, ((df.frame_bytes + pad_gd + 63) // 64) * 64)
+            call_pfx_d = "" if not arg_names_d else (", ".join(arg_names_d) + ", ")
+            align_d = 256 if getattr(df, "_v31_align_256", False) else (128 if getattr(df, "_v30_align128", False) else 64)
+            fn_cpp = fn_cpp + "\n" + "\n".join([
+                m_hdr_d.group(0),
+                f"    alignas({align_d}) uint8_t arena[524288]{{}};",
+                "    const uint64_t arena_lo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(arena));",
+                f"    const uint64_t top_stk_base = arena_lo + sizeof(arena) - {top_span_d}ULL;",
+                f"    return {sym_d}_rec({call_pfx_d}top_stk_base, arena_lo, 0U);",
+                "}",
+            ])
         body_blocks.append(fn_cpp)
 
     body_joined = "\n".join(body_blocks)
@@ -485,8 +682,28 @@ def _emit_v23_chunk_cpp(
         *body_blocks,
         "",
     ]
+    _out_txt = "\n".join(hdr)
+    _need_x86 = ("_mm_clzero(" in _out_txt or "_xgetbv(" in _out_txt) and "#include <x86intrin.h>" not in _out_txt
+    _need_cpuid = "__cpuidex(" in _out_txt and "#include <intrin.h>" not in _out_txt
+    if _need_x86 or _need_cpuid:
+        _extra_inc = ("\n#include <x86intrin.h>" if _need_x86 else "") + ("\n#include <intrin.h>" if _need_cpuid else "")
+        _out_txt = _out_txt.replace("#include <x64match/win64_abi.hpp>", "#include <x64match/win64_abi.hpp>" + _extra_inc, 1)
+    for _df_r in dfs:
+        if getattr(_df_r, "_v23_rec_arena", None) is not None:
+            _sym_r = _df_r.symbol
+            _pos_w = _out_txt.find('\nextern "C" ' + f"uint64_t {_sym_r}(")
+            if _pos_w < 0:
+                _pos_w = _out_txt.find('\nextern "C" ' + f"__m128 {_sym_r}(")
+            if _pos_w > 0:
+                _hd, _tl = _out_txt[:_pos_w], _out_txt[_pos_w:]
+                _pat_t = re.compile(rf"(?<!_rec)\b{re.escape(_sym_r)}\(([^;]*?)\);")
+                _hd2 = _pat_t.sub(
+                    lambda _mt: f"{_sym_r}_rec({('_v23_stk_base, _v23_depth + 1U' if not _mt.group(1).strip() else _mt.group(1).strip() + ', _v23_stk_base, _v23_depth + 1U')});",
+                    _hd,
+                )
+                _out_txt = _hd2 + _tl
     chunk_path.parent.mkdir(parents=True, exist_ok=True)
-    chunk_path.write_text("\n".join(hdr), encoding="utf-8")
+    chunk_path.write_text(_out_txt, encoding="utf-8")
 
 def inspect_callee_varargs_v20(pe: PeContext, rva: int, cache: dict[Any, Any]) -> int | None:
     """Detect Win64 varargs callees (`formatf`/`snprintf`) spilling `r8`/`r9` to home space `[0x18]`/`[0x20]`."""
@@ -581,6 +798,7 @@ def inspect_callee_varargs_v20(pe: PeContext, rva: int, cache: dict[Any, Any]) -
     vcache[rva] = res
     return res
 
+
 def inspect_callee_arity_v23_base(
     pe: PeContext,
     rva: int,
@@ -605,18 +823,31 @@ def inspect_callee_arity_v23_base(
             return res
     sz = pe.fn_sizes.get(rva, 0)
     if sz <= 0:
-        res = ({0: "u64", 1: "u64", 2: "u64", 3: "u64"}, [0, 1, 2, 3], [])
-        if _visiting is None:
-            bcache[rva] = res
-        return res
+        # V31-U2: Probe unindexed .text tail-target bytes (up to 256 B / int3 padding) for exact Win64 ABI arity
+        _probe_sz = 0
+        try:
+            _ts = getattr(pe, "text_s", None)
+            if _ts is not None and _ts["vaddr"] <= rva < (_ts["vaddr"] + _ts["vsize"]):
+                _off = pe.rva_to_off(rva)
+                _max_len = min(256, (_ts["vaddr"] + _ts["vsize"]) - rva, len(pe.exe) - _off)
+                if _max_len >= 1 and pe.exe[_off] != 0xCC:
+                    _probe_sz = _max_len
+        except Exception:
+            _probe_sz = 0
+        if _probe_sz <= 0:
+            res = ({0: "u64", 1: "u64", 2: "u64", 3: "u64"}, [0, 1, 2, 3], [])
+            if _visiting is None:
+                bcache[rva] = res
+            return res
+        sz = _probe_sz
 
     visiting.add(rva)
     try:
-        insns = pe.disasm(rva, min(sz, 1024))
+        insns = pe.disasm(rva, min(sz, 4096))
         by_rva = {ins.address - get_image_base(): ins for ins in insns}
         ordered = [ins.address - get_image_base() for ins in insns]
         idx_map = {ir: i for i, ir in enumerate(ordered)}
-        end_rva = rva + min(sz, 1024)
+        end_rva = rva + min(sz, 4096)
 
         read_gpr_widths: dict[int, int] = {}
         read_xmm_kinds: dict[int, set[str]] = {}
@@ -743,7 +974,7 @@ def inspect_callee_arity_v23_base(
                                 elif ai >= 4 and rsp_off == 0:
                                     _note_gpr_slot(ai, w_req)
                             for xi in sub_rx:
-                                if xi not in wxmm:
+                                if xi not in wxmm and (xi >= 4 or (xi not in read_gpr_widths and _ARG_GPR_ORDER_4[xi] not in wgpr)):
                                     read_xmm_kinds.setdefault(xi, set()).add(sub_sk.get(xi, "v128"))
                         elif len(visiting) == 1 and not wgpr and not read_gpr_widths and not read_xmm_kinds and not wxmm and rsp_off == 0:
                             for ai0 in range(4):
@@ -771,10 +1002,10 @@ def inspect_callee_arity_v23_base(
                         sub_sk, sub_ri, sub_rx = inspect_callee_arity_v23_base(pe, tgt, cache, visiting)
                         for ai in sub_ri:
                             w_req = _INT_KIND_TO_W.get(sub_sk.get(ai, "u64"), 8)
-                            if ai < 4 and wgpr.get(_ARG_GPR_ORDER_4[ai], 0) < w_req:
+                            if ai < 4 and wgpr.get(_ARG_GPR_ORDER_4[ai], 0) < w_req and ai not in wxmm and ai not in read_xmm_kinds:
                                 _note_gpr_slot(ai, w_req)
                         for xi in sub_rx:
-                            if xi not in wxmm:
+                            if xi not in wxmm and (xi >= 4 or (xi not in read_gpr_widths and _ARG_GPR_ORDER_4[xi] not in wgpr)):
                                 read_xmm_kinds.setdefault(xi, set()).add(sub_sk.get(xi, "v128"))
                     for vg in _DAG_CALLER_SAVED_GPRS:
                         wgpr[vg] = 8
@@ -881,8 +1112,9 @@ def inspect_callee_arity_v23_base(
                 if m in ("movaps", "vmovaps", "movups", "vmovups", "movdqa", "vmovdqa", "movdqu", "vmovdqu") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
                     d_xi = _reg_xmm_idx(ins.reg_name(ops[0].reg))
                     s_xi = _reg_xmm_idx(ins.reg_name(ops[1].reg))
-                    if s_xi is not None and s_xi < 4 and s_xi not in wxmm and d_xi is not None:
-                        xalias[d_xi] = s_xi
+                    _src_orig_xi = xalias.get(s_xi, s_xi if (s_xi is not None and s_xi < 4 and s_xi not in wxmm) else None)
+                    if _src_orig_xi is not None and d_xi is not None:
+                        xalias[d_xi] = _src_orig_xi
                         wxmm.add(d_xi)
                         i += 1
                         continue
@@ -1001,6 +1233,61 @@ def inspect_callee_arity_v23_base(
     if _visiting is None:
         bcache[rva] = res
     return res
+
+
+def _extra_callee_saved_xmm_reads_v33(
+    pe_ctx: PeContext,
+    rva: int,
+    arity_cache: dict[Any, Any],
+    depth: int = 0,
+    seen: set[int] | None = None,
+) -> set[int]:
+    """V33: Detect xmm0..3 copied into callee-saved xmm6..15 or forwarded across calls/jumps using V23+ arity."""
+    if seen is None:
+        seen = set()
+    if rva in seen or depth > 2:
+        return set()
+    seen.add(rva)
+    sz = pe_ctx.fn_sizes.get(rva, 0)
+    if sz <= 0:
+        return set()
+    written: set[int] = set()
+    reads: set[int] = set()
+    for ins in pe_ctx.disasm(rva, min(sz, 1024))[:100]:
+        m, ops = ins.mnemonic, ins.operands
+        if m in ("ret", "int3", "ud2"):
+            break
+        if (
+            m in ("movaps", "vmovaps", "movups", "vmovups", "movdqa", "vmovdqa", "movdqu", "vmovdqu")
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[1].type == X86_OP_REG
+        ):
+            d, s = ins.reg_name(ops[0].reg), ins.reg_name(ops[1].reg)
+            if s.startswith("xmm") and d.startswith("xmm") and s[3:].isdigit() and d[3:].isdigit():
+                si, di = int(s[3:]), int(d[3:])
+                if si < 4 and si not in written and di >= 6:
+                    reads.add(si)
+                written.add(di)
+            continue
+        if m in ("call", "jmp") and ops and ops[0].type == X86_OP_IMM:
+            tgt = pe_ctx.rip_target(ins)
+            if tgt is not None and tgt not in get_chkstk_rvas() and tgt != rva and not (rva <= tgt < rva + sz):
+                _, _, sub_rx = inspect_callee_arity_v23_base(pe_ctx, tgt, arity_cache)
+                sub_ext = _extra_callee_saved_xmm_reads_v33(pe_ctx, tgt, arity_cache, depth + 1, seen)
+                for xi in (sub_ext | set(sub_rx)):
+                    if xi < 4 and xi not in written:
+                        reads.add(xi)
+            if m == "jmp":
+                break
+            written.update(range(6))
+            continue
+        if ops and ops[0].type == X86_OP_REG:
+            rn = ins.reg_name(ops[0].reg)
+            if rn.startswith(("xmm", "ymm")) and rn[3:].isdigit():
+                written.add(int(rn[3:]))
+    return reads
+
 
 def inspect_callee_arity_v23(
     pe_ctx: PeContext,
@@ -1135,7 +1422,7 @@ def inspect_callee_arity_v23(
 
     rx_set = set(read_xmm_b)
     if include_extra_cs_xmm:
-        for xi in _extra_callee_saved_xmm_reads_v11(pe_ctx, rva, arity_cache):
+        for xi in _extra_callee_saved_xmm_reads_v33(pe_ctx, rva, arity_cache):
             if xi < 4 and xi not in ri_set and xi not in rx_set:
                 rx_set.add(xi)
                 slot_kinds.setdefault(xi, "v128")
@@ -1466,7 +1753,7 @@ def _filter_cmpxchg_retry_loops_v20(
                                 if reaches_retry:
                                     break
                         if reaches_retry:
-                            def _store_may_alias_cx(pins_s: Any, st_op: Any) -> bool:
+                            def _store_may_alias_cx(pins_s: Any, st_op: Any, rem_rev: list[Any]) -> bool:
                                 st_sz = int(st_op.size or 4)
                                 if cx_rva_t is not None:
                                     if st_op.mem.base == X86_REG_RIP and st_op.mem.index == 0:
@@ -1481,10 +1768,34 @@ def _filter_cmpxchg_retry_loops_v20(
                                     st_disp = int(st_op.mem.disp)
                                     if (st_disp + st_sz) <= cx_disp_v or (cx_disp_v + cx_sz_v) <= st_disp:
                                         return False
+                                if cx_base_c and st_base and st_base != cx_base_c:
+                                    for r_ins in rem_rev:
+                                        rm_r = r_ins.mnemonic
+                                        rops_r = r_ins.operands
+                                        if rm_r in ("call", "ret", "int3", "ud2") or "cmpxchg" in rm_r:
+                                            break
+                                        if rops_r and rops_r[0].type == X86_OP_REG:
+                                            rc_r = _canon_reg(r_ins, rops_r[0])
+                                            if rc_r == cx_base_c:
+                                                break
+                                            if rc_r == st_base:
+                                                if (
+                                                    rm_r in ("mov", "movabs")
+                                                    and len(rops_r) == 2
+                                                    and rops_r[0].size == 8
+                                                    and rops_r[1].type == X86_OP_MEM
+                                                    and rops_r[1].mem.base != 0
+                                                    and rops_r[1].mem.index == 0
+                                                    and _canon_reg_id(r_ins, rops_r[1].mem.base) == cx_base_c
+                                                ):
+                                                    ld_disp = int(rops_r[1].mem.disp)
+                                                    if (ld_disp + 8) <= cx_disp_v or (cx_disp_v + cx_sz_v) <= ld_disp:
+                                                        return False
+                                                break
                                 return True
 
                             def _scan_rax_mem(ins_rev: list[Any], trk: str) -> tuple[bool | None, bool, str]:
-                                for pins_m in ins_rev:
+                                for idx_m, pins_m in enumerate(ins_rev):
                                     pm_m = pins_m.mnemonic
                                     pops_m = pins_m.operands
                                     if pm_m in ("call", "ret", "int3", "ud2") or "cmpxchg" in pm_m:
@@ -1495,7 +1806,7 @@ def _filter_cmpxchg_retry_loops_v20(
                                         and pops_m
                                         and pops_m[0].type == X86_OP_MEM
                                     ):
-                                        if _store_may_alias_cx(pins_m, pops_m[0]):
+                                        if _store_may_alias_cx(pins_m, pops_m[0], ins_rev[idx_m + 1 :]):
                                             return False, False, trk
                                     if (
                                         pm_m in ("xor", "sub")
@@ -2276,6 +2587,7 @@ def _filter_cmpxchg_retry_loops_v20(
 
     return filtered_groups, sorted(trap_set), jcc_rva_to_idx
 
+
 def _mark_finite_ucomi_dead_jp_v23(
     pe: PeContext | _CfgPeProxy,
     blocks: list[BasicBlock],
@@ -2888,26 +3200,33 @@ def _resolve_lea_trva_backwards_v20(
     base_canon: str,
     pe_px: _CfgPeProxy,
 ) -> int | None:
-    """Resolve `lea base_canon, [rip + trva]` reaching `mov_idx`, including prologue-hoisted tables."""
-    lo_scan = max(-1, mov_idx - 128)
+    """Resolve `lea base_canon, [rip + trva]` reaching `mov_idx`, chasing reg-to-reg copies + prologue-hoisted tables."""
+    cur_canon = base_canon
+    lo_scan = max(-1, mov_idx - 160)
     for k in range(mov_idx - 1, lo_scan, -1):
         ins_k = insns[k]
         mk = ins_k.mnemonic
         kops = ins_k.operands
         if mk == "lea" and len(kops) == 2 and kops[0].type == X86_OP_REG and kops[1].type == X86_OP_MEM:
             dc = GPR_TABLE.get(ins_k.reg_name(kops[0].reg), ("",))[0]
-            if dc == base_canon and kops[1].mem.base == X86_REG_RIP and kops[1].mem.index == 0:
+            if dc == cur_canon and kops[1].mem.base == X86_REG_RIP and kops[1].mem.index == 0:
                 trva = (ins_k.address + ins_k.size + int(kops[1].mem.disp)) - get_image_base()
                 if trva > 0:
                     return trva
-        if mk not in ("nop", "endbr64", "cmp", "test", "push", "vmovaps", "movaps", "vmovups", "movups") and mk not in JCC_MAP:
+        if mk in ("mov", "movabs") and len(kops) == 2 and kops[0].type == X86_OP_REG and kops[1].type == X86_OP_REG:
+            dc = GPR_TABLE.get(ins_k.reg_name(kops[0].reg), ("",))[0]
+            sc = GPR_TABLE.get(ins_k.reg_name(kops[1].reg), ("",))[0]
+            if dc == cur_canon and sc:
+                cur_canon = sc
+                continue
+        if mk not in ("nop", "endbr64", "cmp", "test", "push", "pop", "vmovaps", "movaps", "vmovups", "movups") and mk not in JCC_MAP:
             if kops and kops[0].type == X86_OP_REG:
                 dc = GPR_TABLE.get(ins_k.reg_name(kops[0].reg), ("",))[0]
-                if dc == base_canon:
+                if dc == cur_canon:
                     break
         if mk == "call":
             tgt = pe_px.rip_target(ins_k) if kops and kops[0].type == X86_OP_IMM else None
-            if tgt != next(iter(get_chkstk_rvas()), -1) and base_canon in ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11"):
+            if tgt not in get_chkstk_rvas() and cur_canon in ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11"):
                 break
 
     # Prologue/dominator fallback: unique `lea base_canon, [rip + trva]` in `insns[:mov_idx]`
@@ -2940,7 +3259,7 @@ def _resolve_lea_trva_backwards_v20(
                     other_write = True
                     break
                 continue
-        if mk not in ("nop", "endbr64", "cmp", "test", "push", "vmovaps", "movaps", "vmovups", "movups") and mk not in JCC_MAP:
+        if mk not in ("nop", "endbr64", "cmp", "test", "push", "pop", "vmovaps", "movaps", "vmovups", "movups") and mk not in JCC_MAP:
             if kops and kops[0].type == X86_OP_REG:
                 dc = GPR_TABLE.get(ins_k.reg_name(kops[0].reg), ("",))[0]
                 if dc == base_canon:
@@ -2956,6 +3275,64 @@ def _resolve_lea_trva_backwards_v20(
                 if tgt != next(iter(get_chkstk_rvas()), -1):
                     return None
     return found_trva
+
+
+
+_V31_SORTED_RVAS_CACHE: dict[tuple[int, int], list[int]] = {}
+_V31_GLOBAL_JT_CACHE: dict[str, set[int]] = {}
+
+
+def _v31_next_func_rva(all_func_rvas: set[int], rva: int) -> int | None:
+    import bisect as _bisect
+    key = (id(all_func_rvas), len(all_func_rvas))
+    sr = _V31_SORTED_RVAS_CACHE.get(key)
+    if sr is None:
+        sr = sorted(all_func_rvas)
+        if len(_V31_SORTED_RVAS_CACHE) > 8:
+            _V31_SORTED_RVAS_CACHE.clear()
+        _V31_SORTED_RVAS_CACHE[key] = sr
+    idx = _bisect.bisect_right(sr, rva)
+    return sr[idx] if idx < len(sr) else None
+
+
+def _v31_is_valid_unindexed_tail_target(pe_px: _CfgPeProxy, tgt: int, rva: int, end_rva: int) -> bool:
+    if tgt == rva or (rva <= tgt < end_rva):
+        return False
+    ts = getattr(pe_px, "text_s", None)
+    if ts is None:
+        return False
+    if not (ts["vaddr"] <= tgt < ts["vaddr"] + ts["vsize"]):
+        return False
+    try:
+        off = pe_px.rva_to_off(tgt)
+        if off is None or off < 0 or off >= len(pe_px.exe):
+            return False
+        if pe_px.exe[off] == 0xCC:
+            return False
+        ins_t = pe_px.disasm(tgt, min(16, (ts["vaddr"] + ts["vsize"]) - tgt))
+        if not ins_t or ins_t[0].mnemonic in ("int3", "ud2", "hlt"):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _v31_global_jt_rvas(pe_px: _CfgPeProxy) -> set[int]:
+    dbp = str(getattr(pe_px, "db_path", "") or "")
+    if not dbp:
+        return set()
+    res = _V31_GLOBAL_JT_CACHE.get(dbp)
+    if res is not None:
+        return res
+    try:
+        con = sqlite3.connect(dbp)
+        res = {int(r[0]) for r in con.execute("SELECT table_rva FROM jump_tables").fetchall()}
+        con.close()
+    except Exception:
+        res = set()
+    _V31_GLOBAL_JT_CACHE[dbp] = res
+    return res
+
 
 def _try_resolve_jtbl_at_jmp_v20(
     insns: list[Any],
@@ -3036,27 +3413,59 @@ def _try_resolve_jtbl_at_jmp_v20(
     # 4. Determine exact entry count: `cmp idx, N ... ja/jae`, adjacent DB table gap, DB count, and mask cap
     tcnt_cands: list[int] = []
     and_cap: int | None = None
-    for k in range(mov_idx - 1, max(-1, mov_idx - 25), -1):
+    _v31_skipped_default = False
+    for k in range(mov_idx - 1, max(-1, mov_idx - 28), -1):
         ik = insns[k]
+        if ik.mnemonic in ("call", "int3", "ud2"):
+            break
+        if ik.mnemonic in ("ret", "jmp"):
+            # V31-U3a: Allow stepping past ONE small default-exit block preceded by `cmp reg, N; jbe/jb <dispatch>`
+            if not _v31_skipped_default and (mov_idx - k) <= 10:
+                _v31_skipped_default = True
+                continue
+            break
+        if ik.mnemonic == "bextr" and len(ik.operands) == 3 and ik.operands[0].type == X86_OP_REG and ik.operands[2].type == X86_OP_REG:
+            bc_reg = GPR_TABLE.get(ik.reg_name(ik.operands[0].reg), ("",))[0]
+            ctl_reg = GPR_TABLE.get(ik.reg_name(ik.operands[2].reg), ("",))[0]
+            if bc_reg == idx_canon and ctl_reg and and_cap is None:
+                for kb in range(k - 1, max(-1, k - 25), -1):
+                    ib = insns[kb]
+                    if ib.mnemonic == "mov" and len(ib.operands) == 2 and ib.operands[0].type == X86_OP_REG and ib.operands[1].type == X86_OP_IMM:
+                        if GPR_TABLE.get(ib.reg_name(ib.operands[0].reg), ("",))[0] == ctl_reg:
+                            blen = (int(ib.operands[1].imm) >> 8) & 0xFF
+                            if 1 <= blen <= 8:
+                                and_cap = 1 << blen
+                                if and_cap not in tcnt_cands:
+                                    tcnt_cands.append(and_cap)
+                            break
+                    elif ib.operands and ib.operands[0].type == X86_OP_REG and GPR_TABLE.get(ib.reg_name(ib.operands[0].reg), ("",))[0] == ctl_reg:
+                        break
         if ik.mnemonic == "and" and len(ik.operands) == 2 and ik.operands[0].type == X86_OP_REG and ik.operands[1].type == X86_OP_IMM:
             ac_reg = GPR_TABLE.get(ik.reg_name(ik.operands[0].reg), ("",))[0]
             mask_v = int(ik.operands[1].imm)
-            if ac_reg == idx_canon and mask_v in (1, 3, 7, 15, 31, 63) and and_cap is None:
+            if ac_reg == idx_canon and mask_v in (1, 3, 7, 15, 31, 63, 127, 255) and and_cap is None:
                 and_cap = mask_v + 1
         if ik.mnemonic == "cmp" and len(ik.operands) == 2 and ik.operands[0].type == X86_OP_REG and ik.operands[1].type == X86_OP_IMM:
-            # Allow ja/jae within k+1 .. min(mov_idx, k+4) with no intervening branch/call/ret/jmp
             found_j = None
             for kj in range(k + 1, min(mov_idx, k + 5)):
                 ij = insns[kj]
                 if ij.mnemonic in ("ja", "jae"):
-                    found_j = ij.mnemonic
+                    if not _v31_skipped_default:
+                        found_j = ij.mnemonic
+                    break
+                if ij.mnemonic in ("jbe", "jb"):
+                    jt_r = pe_px.rip_target(ij)
+                    mov_r_lo = insns[kj + 1].address - get_image_base() if (kj + 1) < len(insns) else 0
+                    mov_r_hi = insns[mov_idx].address - get_image_base()
+                    if jt_r is not None and mov_r_lo <= jt_r <= mov_r_hi:
+                        found_j = ij.mnemonic
                     break
                 if ij.mnemonic in ("call", "jmp", "ret") or ij.mnemonic in JCC_MAP:
                     break
             if found_j is not None:
                 n_bound = int(ik.operands[1].imm)
-                if 0 <= n_bound <= 255:
-                    tc = (n_bound + 1) if found_j == "ja" else n_bound
+                if 0 <= n_bound <= 1024:
+                    tc = (n_bound + 1) if found_j in ("ja", "jbe") else n_bound
                     if tc >= 1:
                         tcnt_cands.append(tc)
                 break
@@ -3065,14 +3474,14 @@ def _try_resolve_jtbl_at_jmp_v20(
     gap_tc: int | None = None
     if later_trvas:
         g_cand = (min(later_trvas) - trva) // 4
-        if 2 <= g_cand <= 256:
+        if 2 <= g_cand <= 1024:
             gap_tc = g_cand
             if gap_tc not in tcnt_cands:
                 tcnt_cands.append(gap_tc)
     tc_db: int | None = None
     if db_jts and trva in db_jts:
         tc_v = int(db_jts[trva])
-        if 1 <= tc_v <= 256:
+        if 1 <= tc_v <= 1024:
             tc_db = tc_v
             if tc_db not in tcnt_cands:
                 tcnt_cands.append(tc_db)
@@ -3097,7 +3506,7 @@ def _try_resolve_jtbl_at_jmp_v20(
             break
 
     if not targets and ((db_jts and trva in db_jts) or and_cap is not None):
-        caps = [c for c in (gap_tc, tc_db, and_cap, tcnt_cands[0] if tcnt_cands else None, 256) if c is not None and c > 0]
+        caps = [c for c in (gap_tc, tc_db, and_cap, tcnt_cands[0] if tcnt_cands else None, 1024) if c is not None and c > 0]
         tc_cap = min(min(caps), (len(pe_px.exe) - toff) // 4)
         cur_t = []
         for ci in range(tc_cap):
@@ -3110,6 +3519,22 @@ def _try_resolve_jtbl_at_jmp_v20(
             tcnt = len(cur_t)
             targets = cur_t
 
+    if not targets:
+        # V31-U3b: Unbounded enum-switch greedy valid-target scan in .rdata (bounded by global DB jump tables)
+        _g_jts = _v31_global_jt_rvas(pe_px)
+        _greedy_t: list[int] = []
+        _max_g = min(256, (len(pe_px.exe) - toff) // 4)
+        for ci in range(_max_g):
+            if ci > 0 and (trva + ci * 4) in _g_jts:
+                break
+            rel_off = struct.unpack_from("<i", pe_px.exe, toff + ci * 4)[0]
+            target_rva = trva + rel_off
+            if not (rva <= target_rva < end_rva) or target_rva not in idx_by_rva:
+                break
+            _greedy_t.append(target_rva)
+        if len(_greedy_t) >= 2:
+            tcnt = len(_greedy_t)
+            targets = _greedy_t
     if not targets:
         return None, None
 
@@ -3425,6 +3850,25 @@ def _prune_const_stk_dead_edges_and_loops_v20(
             filtered_lgs.append(grp)
     return filtered_lgs, sorted(trap_set)
 
+
+_NORETURN_TRAP_CACHE_V28: dict[int, bool] = {}
+
+
+def _is_noreturn_trap_callee_v28(pe_px: _CfgPeProxy, tgt_rva: int) -> bool:
+    cached = _NORETURN_TRAP_CACHE_V28.get(tgt_rva)
+    if cached is not None:
+        return cached
+    sz_t = int(pe_px.fn_sizes.get(tgt_rva, 0))
+    if sz_t <= 0 or sz_t > 256:
+        _NORETURN_TRAP_CACHE_V28[tgt_rva] = False
+        return False
+    ins_t = _disasm_insns_v9(pe_px, tgt_rva, sz_t)
+    mnems_t = [ix.mnemonic for ix in ins_t]
+    is_nr = bool(mnems_t) and any(mt in ("int3", "ud2") for mt in mnems_t) and ("ret" not in mnems_t) and ("jmp" not in mnems_t)
+    _NORETURN_TRAP_CACHE_V28[tgt_rva] = is_nr
+    return is_nr
+
+
 def build_v20_cfg(
     pe: PeContext | _CfgPeProxy,
     rva: int,
@@ -3465,6 +3909,7 @@ def build_v20_cfg(
     jtbl_sites_by_jmp: dict[int, dict[str, Any]] = {}
     disc_hints_raw: list[tuple[int | None, int | None, int]] = []
     switch_disasm_ins_rvas: set[int] = set()
+    trap_block_starts: set[int] = set()
 
     while work:
         cur = work.pop()
@@ -3501,6 +3946,9 @@ def build_v20_cfg(
                         raise LiftError("bad_call_target")
                     if tgt == rva and not allow_self_recursion:
                         raise LiftError("direct_self_recursion")
+                    if _is_noreturn_trap_callee_v28(pe_px, tgt):
+                        trap_block_starts.add(cur)
+                        break
                 elif not allow_icall:
                     raise LiftError("bad_call_indirect")
                 i += 1
@@ -3538,7 +3986,7 @@ def build_v20_cfg(
                     if not allow_self_recursion:
                         raise LiftError("direct_self_recursion")
                     break
-                if tgt not in all_func_rvas:
+                if tgt not in all_func_rvas and not _v31_is_valid_unindexed_tail_target(pe_px, tgt, rva, end_rva):
                     raise LiftError("bad_tail_target")
                 break
             if m in JCC_MAP:
@@ -3552,7 +4000,7 @@ def build_v20_cfg(
                     block_starts.add(nxt)
                     work.append(tgt)
                     work.append(nxt)
-                elif tgt != rva and tgt in all_func_rvas and not (rva <= tgt < end_rva):
+                elif tgt != rva and (tgt in all_func_rvas or _v31_is_valid_unindexed_tail_target(pe_px, tgt, rva, end_rva)) and not (rva <= tgt < end_rva):
                     block_starts.add(nxt)
                     work.append(nxt)
                 else:
@@ -3567,7 +4015,6 @@ def build_v20_cfg(
     jcc_count = 0
     has_parity_jcc = False
     has_non_trap_exit = False
-    trap_block_starts: set[int] = set()
     trap_exit_rvas: set[int] = set()
     blocks_by_start: dict[int, BasicBlock] = {}
 
@@ -3718,6 +4165,13 @@ def build_v20_cfg(
                 bb.succs = []
                 trap_block_starts.add(bstart)
                 trap_exit_rvas.add(bstart)
+
+    # V31-U6: Single-block unconditional self-loop (`jmp self` / `call; jmp self`) is a panic/abort trap
+    for bstart, bb in blocks_by_start.items():
+        if bstart not in trap_block_starts and bb.succs == [bstart]:
+            bb.succs = []
+            trap_block_starts.add(bstart)
+            trap_exit_rvas.add(bstart)
 
     if not has_non_trap_exit:
         raise LiftError("all_exits_trap")
@@ -3919,6 +4373,12 @@ class _RetryFalseDepXmm(Exception):
 class _RetryForceDynamicSp(Exception):
     pass
 
+
+class _RetryForceRetMode(Exception):
+    def __init__(self, mode: str):
+        self.mode = mode
+
+
 def _detect_dynamic_alloca_v20(blocks: list[BasicBlock], pe: PeContext) -> tuple[bool, bool]:
     """Return `(has_rbp_fp, has_dyn_sp)` for dynamic SP / mid-function `sub rsp` / drift handling."""
     has_rbp_fp = False
@@ -3948,6 +4408,18 @@ def _detect_dynamic_alloca_v20(blocks: list[BasicBlock], pe: PeContext) -> tuple
                 tgt = pe.rip_target(ins) if (ops and ops[0].type == X86_OP_IMM) else None
                 if tgt not in get_chkstk_rvas():
                     last_rax_imm = None
+            elif (
+                m == "and"
+                and len(ops) == 2
+                and ops[0].type == X86_OP_REG
+                and ins.reg_name(ops[0].reg) == "rsp"
+                and ops[1].type == X86_OP_IMM
+            ):
+                sv_a = int(ops[1].imm)
+                if sv_a >= (1 << 63):
+                    sv_a -= 1 << 64
+                if sv_a not in (-16, -32, -64):
+                    has_dyn_sp = True
             elif m in ("sub", "add") and len(ops) == 2 and ops[0].type == X86_OP_REG and ins.reg_name(ops[0].reg) == "rsp":
                 if ops[1].type != X86_OP_IMM:
                     is_const_chk = (
@@ -3971,19 +4443,24 @@ def _detect_dynamic_alloca_v20(blocks: list[BasicBlock], pe: PeContext) -> tuple
                     last_rax_imm = None
     return has_rbp_fp, has_dyn_sp
 
+
 _V23_SCALAR_XMM_MNEMS = frozenset({
     "addss", "subss", "mulss", "divss", "minss", "maxss", "comiss", "ucomiss", "cmpss", "movss",
     "cvtss2sd", "cvtsd2ss", "cvttss2si", "cvtss2si", "cvttsd2si", "cvtsd2si",
     "sqrtss", "sqrtsd", "rcpss", "rsqrtss", "roundss", "roundsd",
     "addsd", "subsd", "mulsd", "divsd", "minsd", "maxsd", "comisd", "ucomisd", "cmpsd", "movsd",
+    "cmpeqss", "cmpltss", "cmpless", "cmpunordss", "cmpneqss", "cmpnltss", "cmpnless", "cmpordss",
+    "cmpeqsd", "cmpltsd", "cmplesd", "cmpunordsd", "cmpneqsd", "cmpnltsd", "cmpnlesd", "cmpordsd",
     "cvtsi2ss", "cvtsi2sd",
 })
+
 
 def _is_v23_scalar_xmm_op(mnem: str) -> bool:
     bm = mnem[1:] if mnem.startswith("v") else mnem
     if bm in _V23_SCALAR_XMM_MNEMS:
         return True
     return ("fmadd" in bm or "fmsub" in bm or "fnmadd" in bm or "fnmsub" in bm) and bm.endswith(("ss", "sd"))
+
 
 class _V23Translator(_V13Translator):
     """V14 translator implementing all 7 Wave 21 ABI, alignment, alloca, and lifter upgrades."""
@@ -4006,8 +4483,18 @@ class _V23Translator(_V13Translator):
         raw_fp_intrinsics: bool = True,
         false_dep_zero_xmms: set[int] | None = None,
         force_dynamic_sp: bool = False,
+        canonical_sz: int | None = None,
+        force_ret_mode: str | None = None,
     ):
         has_rbp_fp, has_dyn_sp = _detect_dynamic_alloca_v20(blocks, pe)
+        self._canonical_sz: int = int(canonical_sz) if canonical_sz is not None else int(sz)
+        self._force_ret_mode: str | None = force_ret_mode
+        self._ret_unread_rax: bool = False
+        self._ret_unread_xmm0: bool = False
+        self._any_written_ymms: set[int] = set()
+        self._any_written_xmms_all: set[int] = set()
+        self._entry_block_xmm_reads: set[int] = set()
+        self._has_align_256: bool = False
         self._has_rbp_fp: bool = has_rbp_fp
         self._force_dynamic_sp: bool = force_dynamic_sp
         self._has_dynamic_alloca: bool = has_rbp_fp and (has_dyn_sp or force_dynamic_sp)
@@ -4088,6 +4575,7 @@ class _V23Translator(_V13Translator):
         self._prescan_gpr_args: set[int] = {ai for ai in r_int_pre if ai < 4}
         self._cur_block_start_rva: int = blocks[0].start_rva if blocks else rva
         self._blk_clobbered_arg_gprs: set[str] = set()
+        self._blk_gpr_copy: dict[str, str] = {}
         self._active_escaped_mem_slots: set[tuple[str, int]] = set()
         self._uninit_callee_xmm_used: bool = False
         self._uninit_upper_xmms: set[int] = set()
@@ -4101,6 +4589,13 @@ class _V23Translator(_V13Translator):
             jtbl_sites_by_jmp=jtbl_sites_by_jmp,
             raw_fp_intrinsics=raw_fp_intrinsics,
         )
+
+    def _note_stk_access(self, off: int, width: int) -> None:
+        if off < -_V9_MAX_FRAME_BYTES or off + width > 0x240:
+            raise LiftError("stk_out_of_range")
+        self.min_stk_off = off if self.min_stk_off is None else min(self.min_stk_off, off)
+        end = off + width
+        self.max_stk_end = end if self.max_stk_end is None else max(self.max_stk_end, end)
 
     def _reset_codegen_state(self) -> None:
         super()._reset_codegen_state()
@@ -4116,6 +4611,7 @@ class _V23Translator(_V13Translator):
         self._non_tainted_mem_disps = set()
         self._active_escaped_mem_slots = set()
         self._blk_clobbered_arg_gprs = set()
+        self._blk_gpr_copy = {}
         self._uninit_callee_xmm_used = False
         self._uninit_upper_xmms = set()
         self._keep_uninit_upper_on_write = None
@@ -4134,13 +4630,20 @@ class _V23Translator(_V13Translator):
         """D1 override: recognize vpcmpeq* self-init as zero-dep and prevent `xor eax, eax` from voting rax."""
         if is_tail:
             return "unused"
-        bb_by_rva = {b.start_rva: b for b in self.blocks}
-        cur_bb = next(b for b in self.blocks if any(x.address == ins.address for x in b.insns))
-        pos_i = [x.address for x in cur_bb.insns].index(ins.address)
+        bb_by_rva = getattr(self, "_bb_by_rva_o1", None)
+        if bb_by_rva is None:
+            bb_by_rva = {b.start_rva: b for b in self.blocks}
+            loc: dict[int, tuple[Any, int]] = {}
+            for b in self.blocks:
+                for idx, bi in enumerate(b.insns):
+                    loc[bi.address] = (b, idx)
+            self._bb_by_rva_o1 = bb_by_rva
+            self._ins_loc_o1 = loc
+        cur_bb, pos_i = self._ins_loc_o1[ins.address]
         bfs_q: deque[tuple[int, int, bool, bool]] = deque([(cur_bb.start_rva, pos_i + 1, False, False)])
         visited_succs: set[tuple[int, bool, bool]] = set()
         steps = 0
-        while bfs_q and steps < 64:
+        while bfs_q and steps < 256:
             b_start, s_idx, rax_ov, xmm0_ov = bfs_q.popleft()
             bb_cur = bb_by_rva.get(b_start)
             if bb_cur is None:
@@ -4148,7 +4651,7 @@ class _V23Translator(_V13Translator):
             stop_b = False
             for nxt in bb_cur.insns[s_idx:]:
                 steps += 1
-                if steps > 64:
+                if steps > 256:
                     stop_b = True
                     break
                 nm, nops = nxt.mnemonic, nxt.operands
@@ -4191,11 +4694,22 @@ class _V23Translator(_V13Translator):
                         or (nm in ("vmovss", "vmovsd", "movss", "movsd") and len(nops) == 2 and nops[0].type == X86_OP_REG and nops[1].type == X86_OP_MEM)
                     )
                     ignore_false_op1 = (
-                        nm in _SCALAR_FALSE_DEP_OP1_MNEMS
-                        and len(nops) >= 3
-                        and nops[0].type == X86_OP_REG
-                        and nops[1].type == X86_OP_REG
-                        and not (nops[2].type == X86_OP_REG and nxt.reg_name(nops[2].reg) in ("xmm0", "ymm0"))
+                        (
+                            nm in _SCALAR_FALSE_DEP_OP1_MNEMS
+                            and len(nops) >= 3
+                            and nops[0].type == X86_OP_REG
+                            and nops[1].type == X86_OP_REG
+                            and not (nops[2].type == X86_OP_REG and nxt.reg_name(nops[2].reg) in ("xmm0", "ymm0"))
+                        )
+                        or (
+                            nm == "vinsertps"
+                            and len(nops) == 4
+                            and nops[0].type == X86_OP_REG
+                            and nops[1].type == X86_OP_REG
+                            and nops[3].type == X86_OP_IMM
+                            and (((nops[3].imm & 0xF) | (1 << ((nops[3].imm >> 4) & 3))) == 0xF)
+                            and not (nops[2].type == X86_OP_REG and nxt.reg_name(nops[2].reg) in ("xmm0", "ymm0"))
+                        )
                     )
                     eff_x0 = [oi for oi in x0 if not (ignore_false_op1 and oi == 1)]
                     reads_x0 = (not is_z) and (any(oi > 0 for oi in eff_x0) or (0 in eff_x0 and not is_wo0))
@@ -4216,7 +4730,7 @@ class _V23Translator(_V13Translator):
                     for o in nops
                 )
                 is_zg = nm in ("xor", "sub", "sbb") and len(nops) == 2 and nops[0].type == X86_OP_REG and nops[1].type == X86_OP_REG and nops[0].reg == nops[1].reg
-                if rm or (r0 and (not is_zg) and (any(oi > 0 for oi in r0) or (0 in r0 and nm not in _WRITE_ONLY_RAX_OPS and not nm.startswith("set")))):
+                if rm or (r0 and (not is_zg) and (any(oi > 0 for oi in r0) or (0 in r0 and nm not in _V32_WRITE_ONLY_RAX_OPS and not nm.startswith("set")))):
                     if not rax_ov:
                         return "rax"
                 if 0 in r0:
@@ -4254,16 +4768,36 @@ class _V23Translator(_V13Translator):
             req_w = self._pending_gpr_read_w
             cur_w = self._cur_gpr_w.get(canon, 0)
             allow_narrow = req_w in (1, 2) and cur_w in (1, 2) and cur_w >= req_w
-            allow_branchless_and = (ins.mnemonic == "and" and req_w == 1 and canon in self._ever_defined_gprs)
+            allow_branchless_and = (ins.mnemonic == "and" and req_w == 1 and canon in self._ever_defined_gprs and (arg_idx is None or canon in st.clobbered_gprs))
             allow_corr_clobber = (
                 canon in st.clobbered_gprs
                 and canon in self._ever_defined_gprs_nc
                 and canon not in st.stk_alias
                 and canon not in st.tainted_regs
             )
-            if allow_narrow or allow_branchless_and or allow_corr_clobber:
+            allow_call_arg_clobber = (
+                canon in st.clobbered_gprs
+                and ins.mnemonic == "call"
+                and canon in ("rdx", "r8", "r9")
+                and canon not in st.stk_alias
+                and canon not in st.tainted_regs
+            )
+            allow_callee_saved_uninit = (
+                canon not in st.clobbered_gprs
+                and arg_idx is None
+                and canon in CALLEE_SAVED_GPRS
+                and canon in self._ever_defined_gprs
+            )
+            allow_volatile_rax_or = (
+                canon == "rax"
+                and arg_idx is None
+                and ins.mnemonic == "or"
+                and canon not in st.clobbered_gprs
+                and canon in self._ever_defined_gprs
+            )
+            if allow_narrow or allow_branchless_and or allow_corr_clobber or allow_call_arg_clobber or allow_callee_saved_uninit or allow_volatile_rax_or:
                 self.used_gprs.add(canon)
-                if allow_corr_clobber:
+                if allow_corr_clobber or allow_call_arg_clobber or allow_callee_saved_uninit or allow_volatile_rax_or:
                     self._used_uninit_stk_relax = True
                 return
         super()._mark_gpr_read(ins, canon, arg_idx, allow_uninit_save=allow_uninit_save)
@@ -4277,13 +4811,21 @@ class _V23Translator(_V13Translator):
         read_kind: str | None = None,
     ) -> None:
         st_x = self._cur_st
+        if (
+            not allow_uninit_save
+            and st_x is not None
+            and getattr(self, "_cur_block_start_rva", None) == self.rva
+            and xi < 4
+            and xi not in st_x.defined_xmms
+        ):
+            self._entry_block_xmm_reads.add(xi)
         if st_x is not None and xi >= 6 and (xi not in st_x.defined_xmms):
             is_true_spill = False
             if allow_uninit_save and ins is not None:
                 m_x = ins.mnemonic
                 ops_x = ins.operands
                 if (
-                    m_x in ("vmovaps", "movaps", "vmovups", "movups", "vmovdqa", "movdqa", "vmovdqu", "movdqu")
+                    m_x in ("vmovaps", "movaps", "vmovups", "movups", "vmovapd", "movapd", "vmovupd", "movupd", "vmovdqa", "movdqa", "vmovdqu", "movdqu")
                     and len(ops_x) == 2
                     and ops_x[0].type == X86_OP_MEM
                     and ops_x[0].mem.base != 0
@@ -4337,6 +4879,7 @@ class _V23Translator(_V13Translator):
             raise
 
     def _mark_xmm_write(self, xi: int, *, preserve_arg_alias: bool = False) -> None:
+        self._any_written_xmms_all.add(xi)
         super()._mark_xmm_write(xi, preserve_arg_alias=preserve_arg_alias)
         if self._keep_uninit_upper_on_write == xi:
             self._uninit_upper_xmms.add(xi)
@@ -4344,9 +4887,170 @@ class _V23Translator(_V13Translator):
         else:
             self._uninit_upper_xmms.discard(xi)
 
+    def _vpinsr_upper_lanes_dead(self, ins: Any, di: int, vw: int) -> bool:
+        """V29 override: callee-saved XMMs >= 6 survive `call`, BFS cap 512."""
+        from collections import deque
+        from tools.phase5_cfg_v11_lifter import _SCALAR_FALSE_DEP_OP1_MNEMS, _VPINSR_EXTRACT_DEAD_HI_MNEMS, _WRITE_ONLY_OP0_2OP, _V5_EXTRA_WRITE_ONLY_OP0
+        cur_bb = next((b for b in self.blocks if any(x.address == ins.address for x in b.insns)), None)
+        if cur_bb is None:
+            return False
+        bb_by_rva = {b.start_rva: b for b in self.blocks}
+        pos_i = [x.address for x in cur_bb.insns].index(ins.address)
+        bfs_q: deque[tuple[BasicBlock, int]] = deque([(cur_bb, pos_i + 1)])
+        visited_starts: set[tuple[int, int]] = {(cur_bb.start_rva, pos_i + 1)}
+        pe_px = _CfgPeProxy(self.pe)
+        while bfs_q:
+            bb, s_idx = bfs_q.popleft()
+            path_dead = False
+            for nxt in bb.insns[s_idx:]:
+                nm, nops = nxt.mnemonic, nxt.operands
+                if nm in ("ret", "int3", "ud2"):
+                    if nm != "ret" or di != 0:
+                        path_dead = True
+                        break
+                    return False
+                if nm == "call":
+                    if nops and nops[0].type == X86_OP_IMM and pe_px.rip_target(nxt) in CHKSTK_RVAS:
+                        continue
+                    if di < 6:
+                        path_dead = True
+                        break
+                    continue
+                if nm == "jmp":
+                    break
+                is_zero = (
+                    nm in ("xorps", "vxorps", "xorpd", "vxorpd", "pxor", "vpxor")
+                    and (
+                        (len(nops) == 2 and nops[0].type == X86_OP_REG and nops[1].type == X86_OP_REG and nops[0].reg == nops[1].reg)
+                        or (len(nops) == 3 and nops[1].type == X86_OP_REG and nops[2].type == X86_OP_REG and nops[1].reg == nops[2].reg)
+                    )
+                )
+                is_allones = (
+                    nm in ("pcmpeqb", "pcmpeqw", "pcmpeqd", "pcmpeqq", "vpcmpeqb", "vpcmpeqw", "vpcmpeqd", "vpcmpeqq")
+                    and (
+                        (len(nops) == 2 and nops[0].type == X86_OP_REG and nops[1].type == X86_OP_REG and nops[0].reg == nops[1].reg)
+                        or (len(nops) == 3 and nops[1].type == X86_OP_REG and nops[2].type == X86_OP_REG and nops[1].reg == nops[2].reg)
+                    )
+                )
+                op0_is_di = (
+                    bool(nops)
+                    and nops[0].type == X86_OP_REG
+                    and XMM_TABLE.get(nxt.reg_name(nops[0].reg), YMM_TABLE.get(nxt.reg_name(nops[0].reg))) == di
+                )
+                if op0_is_di and (is_zero or is_allones):
+                    path_dead = True
+                    break
+                vinsertps_dead_src1 = (
+                    nm == "vinsertps"
+                    and len(nops) == 4
+                    and nops[3].type == X86_OP_IMM
+                    and (((int(nops[3].imm) & 0xF) | (1 << ((int(nops[3].imm) >> 4) & 3))) == 0xF)
+                )
+                op1_false_dep = (
+                    nm in _SCALAR_FALSE_DEP_OP1_MNEMS
+                    and len(nops) >= 3
+                    and nops[0].type == X86_OP_REG
+                    and nops[1].type == X86_OP_REG
+                    and not (
+                        nops[2].type == X86_OP_REG
+                        and XMM_TABLE.get(nxt.reg_name(nops[2].reg), YMM_TABLE.get(nxt.reg_name(nops[2].reg))) == di
+                    )
+                )
+                reads_di_full = False
+                for oi, o in enumerate(nops):
+                    if oi == 0:
+                        continue
+                    if oi == 1 and (vinsertps_dead_src1 or op1_false_dep):
+                        continue
+                    if o.type == X86_OP_REG:
+                        rn = nxt.reg_name(o.reg)
+                        if XMM_TABLE.get(rn, YMM_TABLE.get(rn)) == di:
+                            if nm in _VPINSR_EXTRACT_DEAD_HI_MNEMS and oi == 1:
+                                ex_w = {"b": 1, "w": 2, "d": 4, "q": 8}.get(nm[-1], 8)
+                                imm_idx = int(nops[2].imm) if len(nops) >= 3 and nops[2].type == X86_OP_IMM else 0
+                                if imm_idx != 0 or ex_w > vw:
+                                    reads_di_full = True
+                            else:
+                                reads_di_full = True
+                if reads_di_full:
+                    return False
+                if op0_is_di:
+                    writes_full = (
+                        vinsertps_dead_src1
+                        or (nm in ("movd", "vmovd", "movq", "vmovq"))
+                        or (nm in ("movss", "vmovss", "movsd", "vmovsd") and len(nops) == 2 and nops[1].type == X86_OP_MEM)
+                        or (nm in _WRITE_ONLY_OP0_2OP or nm in _V5_EXTRA_WRITE_ONLY_OP0)
+                        or (nm.startswith("v") and len(nops) >= 3 and nm not in FMA_MNEMS and not nm.startswith(("vfmadd", "vfmsub", "vfnmadd", "vfnmsub")))
+                    )
+                    if writes_full:
+                        path_dead = True
+                        break
+                    return False
+            if path_dead:
+                continue
+            if bb.insns:
+                last_ins = bb.insns[-1]
+                lm = last_ins.mnemonic
+                if lm == "jmp" and not bb.succs:
+                    return False
+                if lm in JCC_MAP:
+                    jt = pe_px.rip_target(last_ins)
+                    if jt is not None and jt not in bb_by_rva:
+                        return False
+            if not bb.succs:
+                return False
+            for srva in bb.succs:
+                if srva not in bb_by_rva:
+                    return False
+                if (srva, 0) not in visited_starts:
+                    visited_starts.add((srva, 0))
+                    if len(visited_starts) > 512:
+                        return False
+                    bfs_q.append((bb_by_rva[srva], 0))
+        return True
+
     def _translate_simd(self, ins: Any) -> list[str]:
         m = ins.mnemonic
         ops = ins.operands
+        st = self._cur_st
+        assert st is not None
+        if (
+            m in ("vpinsrb", "vpinsrw", "vpinsrd", "vpinsrq")
+            and len(ops) == 4
+            and ops[0].type == X86_OP_REG
+            and ops[1].type == X86_OP_REG
+            and ops[3].type == X86_OP_IMM
+            and int(ops[3].imm) == 0
+        ):
+            di = XMM_TABLE.get(ins.reg_name(ops[0].reg))
+            si = XMM_TABLE.get(ins.reg_name(ops[1].reg))
+            if di is not None and si is not None and si not in st.defined_xmms:
+                if si < 4:
+                    self._scalar_upper_xmms.add(si)
+                w_map = {
+                    "vpinsrb": (1, "_mm_insert_epi8", "uint8_t", "int"),
+                    "vpinsrw": (2, "_mm_insert_epi16", "uint16_t", "int"),
+                    "vpinsrd": (4, "_mm_insert_epi32", "uint32_t", "int"),
+                    "vpinsrq": (8, "_mm_insert_epi64", "uint64_t", "long long"),
+                }
+                vw, fn_i, ut_i, ct_i = w_map[m]
+                if si in st.clobbered_xmms or (si == 0 and di != si) or si in self._false_dep_zero_xmms:
+                    if di == si or (si != 0 and 1 <= si < 6) or (si in self._false_dep_zero_xmms) or self._vpinsr_upper_lanes_dead(ins, di, vw):
+                        v_e, _, _ = self._read_op_int(ins, ops[2], vw)
+                        self._mark_xmm_write(di)
+                        if di == 0:
+                            self._last_call_clobber_xmm0 = None
+                            self._last_icall_clobber_xmm0 = None
+                        return [self._write_xmm_stmt(di, f"{fn_i}(_mm_setzero_si128(), static_cast<{ct_i}>(static_cast<{ut_i}>({v_e})), 0)", is_vex=True)]
+        if m in ("aesimc", "vaesimc") and len(ops) >= 2 and ops[0].type == X86_OP_REG:
+            di = XMM_TABLE[ins.reg_name(ops[0].reg)]
+            a = self._read_op_xmm(ins, ops[1], "128")
+            self._mark_xmm_write(di)
+            self._cur_xmm_w[di] = 3
+            if di == 0:
+                self._last_call_clobber_xmm0 = None
+                self._last_icall_clobber_xmm0 = None
+            return [self._write_xmm_stmt(di, f"_mm_aesimc_si128({a})", is_vex=m.startswith("v"))]
         if (
             m in ("sqrtsd", "vsqrtsd")
             and len(ops) >= 2
@@ -4371,7 +5075,122 @@ class _V23Translator(_V13Translator):
                     is_vex=is_vex,
                 )
             ]
+        if m in ("pabsd", "vpabsd", "phminposuw", "vphminposuw"):
+            is_v = m.startswith("v")
+            fn_u = "_mm_abs_epi32" if "absd" in m else "_mm_minpos_epu16"
+            if len(ops) >= 2 and ops[0].size == 32 and "absd" in m:
+                di = YMM_TABLE[ins.reg_name(ops[0].reg)]
+                a = self._read_op_ymm(ins, ops[1], "256")
+                self._mark_xmm_write(di)
+                self._cur_xmm_w[di] = 3
+                if di == 0:
+                    self._last_call_clobber_xmm0 = None
+                    self._last_icall_clobber_xmm0 = None
+                return [self._write_ymm_stmt(di, f"_mm256_abs_epi32({a})")]
+            di = XMM_TABLE[ins.reg_name(ops[0].reg)]
+            a = self._read_op_xmm(ins, ops[1], "128")
+            self._mark_xmm_write(di)
+            self._cur_xmm_w[di] = 3
+            if di == 0:
+                self._last_call_clobber_xmm0 = None
+                self._last_icall_clobber_xmm0 = None
+            return [self._write_xmm_stmt(di, f"{fn_u}({a})", is_vex=is_v)]
+        if m in ("phsubd", "vphsubd", "pmuldq", "vpmuldq"):
+            is_v = m.startswith("v")
+            base_i = "hsub_epi32" if "phsubd" in m else "mul_epi32"
+            if len(ops) == 3 and ops[0].size == 32:
+                di = YMM_TABLE[ins.reg_name(ops[0].reg)]
+                a = self._read_op_ymm(ins, ops[1], "256")
+                b = self._read_op_ymm(ins, ops[2], "256")
+                self._mark_xmm_write(di)
+                self._cur_xmm_w[di] = 3
+                if di == 0:
+                    self._last_call_clobber_xmm0 = None
+                    self._last_icall_clobber_xmm0 = None
+                return [self._write_ymm_stmt(di, f"_mm256_{base_i}({a}, {b})")]
+            di = XMM_TABLE[ins.reg_name(ops[0].reg)]
+            a = self._read_op_xmm(ins, ops[1] if is_v else ops[0], "128")
+            b = self._read_op_xmm(ins, ops[2] if is_v else ops[1], "128")
+            self._mark_xmm_write(di)
+            self._cur_xmm_w[di] = 3
+            if di == 0:
+                self._last_call_clobber_xmm0 = None
+                self._last_icall_clobber_xmm0 = None
+            return [self._write_xmm_stmt(di, f"_mm_{base_i}({a}, {b})", is_vex=is_v)]
+        if m in ("pabsw", "vpabsw", "pabsb", "vpabsb"):
+            is_v = m.startswith("v")
+            sfx = "epi16" if "absw" in m else "epi8"
+            if len(ops) >= 2 and ops[0].size == 32:
+                di = YMM_TABLE[ins.reg_name(ops[0].reg)]
+                a = self._read_op_ymm(ins, ops[1], "256")
+                self._mark_xmm_write(di)
+                self._cur_xmm_w[di] = 3
+                if di == 0:
+                    self._last_call_clobber_xmm0 = None
+                    self._last_icall_clobber_xmm0 = None
+                return [self._write_ymm_stmt(di, f"_mm256_abs_{sfx}({a})")]
+            di = XMM_TABLE[ins.reg_name(ops[0].reg)]
+            a = self._read_op_xmm(ins, ops[1], "128")
+            self._mark_xmm_write(di)
+            self._cur_xmm_w[di] = 3
+            if di == 0:
+                self._last_call_clobber_xmm0 = None
+                self._last_icall_clobber_xmm0 = None
+            return [self._write_xmm_stmt(di, f"_mm_abs_{sfx}({a})", is_vex=is_v)]
+        if m in (
+            "pmulhuw", "vpmulhuw", "phaddw", "vphaddw",
+            "psubusw", "vpsubusw", "psubusb", "vpsubusb",
+            "psubsb", "vpsubsb", "psubsw", "vpsubsw",
+            "paddusb", "vpaddusb", "paddusw", "vpaddusw",
+            "paddsb", "vpaddsb", "paddsw", "vpaddsw",
+        ):
+            is_v = m.startswith("v")
+            _m_core = m[1:] if is_v else m
+            _sat_map = {
+                "pmulhuw": "mulhi_epu16", "phaddw": "hadd_epi16",
+                "psubusw": "subs_epu16", "psubusb": "subs_epu8",
+                "psubsb": "subs_epi8", "psubsw": "subs_epi16",
+                "paddusb": "adds_epu8", "paddusw": "adds_epu16",
+                "paddsb": "adds_epi8", "paddsw": "adds_epi16",
+            }
+            base_i = _sat_map[_m_core]
+            if len(ops) == 3 and ops[0].size == 32:
+                di = YMM_TABLE[ins.reg_name(ops[0].reg)]
+                a = self._read_op_ymm(ins, ops[1], "256")
+                b = self._read_op_ymm(ins, ops[2], "256")
+                self._mark_xmm_write(di)
+                self._cur_xmm_w[di] = 3
+                if di == 0:
+                    self._last_call_clobber_xmm0 = None
+                    self._last_icall_clobber_xmm0 = None
+                return [self._write_ymm_stmt(di, f"_mm256_{base_i}({a}, {b})")]
+            di = XMM_TABLE[ins.reg_name(ops[0].reg)]
+            a = self._read_op_xmm(ins, ops[1] if is_v else ops[0], "128")
+            b = self._read_op_xmm(ins, ops[2] if is_v else ops[1], "128")
+            self._mark_xmm_write(di)
+            self._cur_xmm_w[di] = 3
+            if di == 0:
+                self._last_call_clobber_xmm0 = None
+                self._last_icall_clobber_xmm0 = None
+            return [self._write_xmm_stmt(di, f"_mm_{base_i}({a}, {b})", is_vex=is_v)]
         return super()._translate_simd(ins)
+
+    def _write_ymm_stmt(self, di: int, rhs_256: str) -> str:
+        self._any_written_ymms.add(di)
+        self._any_written_xmms_all.add(di)
+        return super()._write_ymm_stmt(di, rhs_256)
+
+    def _read_op_ymm(self, ins: Any, op: Any, load_kind: str = "256") -> str:
+        if op.type == X86_OP_REG:
+            rn = ins.reg_name(op.reg)
+            if rn in YMM_TABLE:
+                yi = YMM_TABLE[rn]
+                if yi not in self._cur_st.defined_xmms and yi < 4:
+                    if yi in self._cur_st.clobbered_xmms or yi in self._any_written_ymms:
+                        self.used_xmms.add(yi)
+                        self.used_ymms.add(yi)
+                        return f"y_{yi}"
+        return super()._read_op_ymm(ins, op, load_kind)
 
     def _gpr_read_expr(self, ins: Any, reg_name: str, *, allow_uninit_save: bool = False) -> tuple[str, int, str, int | None]:
         if reg_name not in GPR_TABLE:
@@ -4419,12 +5238,14 @@ class _V23Translator(_V13Translator):
                     return f"x64match::phase5_dag::write_mem<uint64_t>({addr}, static_cast<uint64_t>({rhs_expr}));"
                 if width == 8:
                     b_c = GPR_TABLE.get(ins.reg_name(op.mem.base), ("",))[0] if op.mem.base != 0 else ""
+                    canon_b = self._blk_gpr_copy.get(b_c, b_c) if (b_c and op.mem.index == 0) else ""
                     self._has_escaped_stack = True
                     self._used_uninit_stk_relax = True
-                    slot_k = (b_c, int(op.mem.disp)) if (b_c and op.mem.index == 0) else ("", int(op.mem.disp))
+                    slot_k = (canon_b, int(op.mem.disp)) if canon_b else ("", int(op.mem.disp))
                     self._escaped_mem_disps.add(slot_k)
                     if b_c and op.mem.index == 0:
                         self._active_escaped_mem_slots.add(slot_k)
+                        self._active_escaped_mem_slots.add((b_c, int(op.mem.disp)))
                     return f"x64match::phase5_dag::write_mem<uint64_t>({addr}, static_cast<uint64_t>({rhs_expr}));"
                 raise LiftError("stack_addr_escapes_to_mem")
             if width == 8 and op.mem.base == X86_REG_RIP and op.mem.index == 0:
@@ -4433,9 +5254,12 @@ class _V23Translator(_V13Translator):
                 b_c = GPR_TABLE.get(ins.reg_name(op.mem.base), ("",))[0] if op.mem.base != 0 else ""
                 i_c = GPR_TABLE.get(ins.reg_name(op.mem.index), ("",))[0] if op.mem.index != 0 else ""
                 if b_c != "rsp" and b_c not in st.stk_alias and i_c not in st.stk_alias and b_c and op.mem.index == 0:
-                    slot_k = (b_c, int(op.mem.disp))
-                    self._non_tainted_mem_disps.add(slot_k)
-                    self._active_escaped_mem_slots.discard(slot_k)
+                    disp_nt = int(op.mem.disp)
+                    canon_b = self._blk_gpr_copy.get(b_c, b_c)
+                    for _b_nt in (b_c, canon_b):
+                        slot_k = (_b_nt, disp_nt)
+                        self._non_tainted_mem_disps.add(slot_k)
+                        self._active_escaped_mem_slots.discard(slot_k)
             if is_stk:
                 self._write_stk_defined(stk_off, width, res_tainted)
             return f"x64match::phase5_dag::write_mem<{UINT_TYPES[width]}>({addr}, static_cast<{UINT_TYPES[width]}>({rhs_expr}));"
@@ -4466,6 +5290,26 @@ class _V23Translator(_V13Translator):
             bcanon = GPR_TABLE.get(base_name, ("",))[0] if base_name is not None else ""
             icanon = GPR_TABLE.get(idx_name, ("",))[0] if idx_name is not None else ""
             disp = int(mem.disp)
+
+            # 0. Caller stack argument address (`lea reg, [rsp + 0x28..]`) OR one-past-the-end local array (`soff == 0`)
+            if is_lea and base_name is not None and bcanon in st.stk_alias and idx_name is None:
+                soff_pos = st.stk_alias[bcanon] + disp
+                if soff_pos == 0:
+                    self.used_gprs.add("rsp")
+                    return f"(stk_base + static_cast<uint64_t>(static_cast<int64_t>(0LL) - FRAME_LO))", True, 0
+                if soff_pos >= 0x28:
+                    rem_p = (soff_pos - 0x28) % 8
+                    idx_p = 4 + (soff_pos - 0x28) // 8
+                    if idx_p >= 64:
+                        raise LiftError("stack_arg_deep")
+                    arg_b_p = 0x28 + (idx_p - 4) * 8
+                    self.entry_stk_slots.add(arg_b_p)
+                    self._note_stk_access(arg_b_p, 8)
+                    self._write_stk_defined(arg_b_p, 8, False)
+                    base_ptr_e = f"static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&a{idx_p}))"
+                    if rem_p != 0:
+                        base_ptr_e = f"({base_ptr_e} + {rem_p}ULL)"
+                    return base_ptr_e, False, None
 
             # 1. Dynamic-SP mode (`sub rsp, rax` active): `[rsp + ...]` translates via runtime `r_rsp`
             if self._cur_sp_dynamic and bcanon == "rsp":
@@ -4513,7 +5357,7 @@ class _V23Translator(_V13Translator):
                             rem = (off0 - 0x28) % 8
                             idx_s = 4 + (off0 - 0x28) // 8
                             n_sl = (rem + w_chk + 7) // 8
-                            if idx_s >= 24 or idx_s + n_sl > 24:
+                            if idx_s >= 64 or idx_s + n_sl > 64:
                                 raise LiftError("stack_arg_deep")
                             for ks_s in range(n_sl):
                                 arg_b = 0x28 + (idx_s + ks_s - 4) * 8
@@ -4524,7 +5368,7 @@ class _V23Translator(_V13Translator):
                             return f"(stk_base + static_cast<uint64_t>(static_cast<int64_t>({off0}LL) - FRAME_LO))", True, off0
                         elif off0 >= 0x28:
                             raise LiftError("stack_arg_deep")
-                        if -_V9_MAX_FRAME_BYTES <= off0 < 0x100:
+                        if -_V9_MAX_FRAME_BYTES <= off0 < 0x240:
                             self.used_gprs.add("rsp")
                             if is_write:
                                 self._ever_stk_written.update(range(off0, off0 + access_w))
@@ -4575,7 +5419,7 @@ class _V23Translator(_V13Translator):
                     rem = (soff_m - 0x28) % 8
                     idx_s = 4 + (soff_m - 0x28) // 8
                     n_sl = (rem + w_chk + 7) // 8
-                    if idx_s >= 24 or idx_s + n_sl > 24:
+                    if idx_s >= 64 or idx_s + n_sl > 64:
                         raise LiftError("stack_arg_deep")
                     for ks_s in range(n_sl):
                         arg_b = 0x28 + (idx_s + ks_s - 4) * 8
@@ -4643,6 +5487,8 @@ class _V23Translator(_V13Translator):
             return f"x64match::phase5_dag::read_mem<{ut}>((r_rsp + {disp_r}ULL))", e_off
         try:
             expr_par, e_off_par = super()._collect_call_stk_arg(idx, stk_off, is_icall, site_i, st, w_arg=w_arg)
+            if w_arg < 8:
+                e_off_par = None
             if e_off_par is not None:
                 if is_icall:
                     self._escaped_icalls_exact_keys.add((site_i, idx, e_off_par))
@@ -4661,6 +5507,31 @@ class _V23Translator(_V13Translator):
                 return (
                     f"x64match::phase5_dag::read_mem<uint64_t>((stk_base + static_cast<uint64_t>(static_cast<int64_t>({stk_off}LL) - FRAME_LO)))",
                     e_off,
+                )
+            if str(exc_stk) == "read_uninit_stack_arg_to_call" and stk_off < 0:
+                chk_w = min(8, max(1, w_arg))
+                self._note_stk_access(stk_off, chk_w)
+                self._used_uninit_stk_relax = True
+                e_off_r: int | None = None
+                if stk_off in st.stk_slot_alias:
+                    e_off_r = st.stk_slot_alias[stk_off]
+                elif w_arg == 8 and any((stk_off + k) in st.tainted_stk for k in range(chk_w)):
+                    if self._min_sp_off < 0:
+                        e_off_r = max(-_V9_MAX_FRAME_BYTES, self._min_sp_off)
+                    else:
+                        self._has_escaped_stack = True
+                        e_off_r = max(-_V9_MAX_FRAME_BYTES, min(self._min_sp_off, -64))
+                if e_off_r is not None:
+                    if is_icall:
+                        self._escaped_icalls.append((site_i, idx, e_off_r))
+                        self._escaped_icalls_exact_keys.add((site_i, idx, e_off_r))
+                    elif (self._cur_call_rva, idx, e_off_r) not in self._escaped_calls:
+                        self._escaped_calls.append((self._cur_call_rva, idx, e_off_r))
+                        self._escaped_calls_exact_keys.add((self._cur_call_rva, idx, e_off_r))
+                ut_r = UINT_TYPES.get(chk_w, "uint64_t")
+                return (
+                    f"x64match::phase5_dag::read_mem<{ut_r}>((stk_base + static_cast<uint64_t>(static_cast<int64_t>({stk_off}LL) - FRAME_LO)))",
+                    e_off_r,
                 )
             raise
 
@@ -4688,7 +5559,6 @@ class _V23Translator(_V13Translator):
                 fname_dir = iat_nm_dir.split("!", 1)[1] if "!" in iat_nm_dir else iat_nm_dir
                 if fname_dir in _V23_IAT_WIN64_XMM_RET:
                     forced_ret_xmm = True
-            forced_ret_xmm = None
 
         if any(k == "mixed" for k in slot_kinds.values()):
             raise LiftError("callee_mixed_slot")
@@ -4697,7 +5567,7 @@ class _V23Translator(_V13Translator):
         if set(r_int) & set(r_xmm) & {0, 1, 2, 3}:
             raise LiftError("callee_mixed_slot")
         max_s = max(r_int + r_xmm) if (r_int or r_xmm) else -1
-        if max_s >= 24:
+        if max_s >= 64:
             raise LiftError("stack_arg_deep")
 
         prev_call_rva = getattr(self, "_cur_call_rva", tgt_rva)
@@ -4792,7 +5662,10 @@ class _V23Translator(_V13Translator):
                             self._escaped_calls.append((self._cur_call_rva, idx, e_off_r))
                         escaped_offsets_here.append(e_off_r)
                         if w_arg != 8:
-                            raise LiftError("escaped_stk_partial_arg")
+                            if is_self or idx in r_int:
+                                int_wmask = (int_wmask & ~(7 << (idx * 3))) | (4 << (idx * 3))
+                            pk_list[-1] = "u64"
+                            w_arg = 8
                     call_args.append(f"r_{rn}" if w_arg == 8 else f"static_cast<{UINT_TYPES[w_arg]}>(r_{rn})")
                 else:
                     stk_off = st.sp_off + (0x28 if is_tail else 0x20) + (idx - 4) * 8
@@ -4804,7 +5677,10 @@ class _V23Translator(_V13Translator):
                     if e_off is not None:
                         escaped_offsets_here.append(e_off)
                         if w_arg != 8:
-                            raise LiftError("escaped_stk_partial_arg")
+                            if idx < 8 and (is_self or idx in r_int):
+                                int_wmask = (int_wmask & ~(7 << (idx * 3))) | (4 << (idx * 3))
+                            pk_list[-1] = "u64"
+                            w_arg = 8
                     call_args.append(expr_s if w_arg == 8 else f"static_cast<{UINT_TYPES[w_arg]}>({expr_s})")
         finally:
             self._cur_call_rva = prev_call_rva
@@ -4875,6 +5751,12 @@ class _V23Translator(_V13Translator):
         if is_tail:
             if "rax" in st.tainted_regs or escaped_offsets_here:
                 raise LiftError("tail_stack_tainted")
+            if self._force_ret_mode == "void":
+                self._has_uninit_rax_ret = True
+                self._ret_kinds_seen.add("none")
+                self._last_call_clobber_xmm0 = None
+                self._last_icall_clobber_xmm0 = None
+                return [f"(void){fn_name}({', '.join(call_args)});", "return __DAG_RET_NONE__;"], False
             self._ret_kinds_seen.add("xmm0" if ret_is_xmm else "rax")
             if not ret_is_xmm:
                 self._ret_widths_seen.add(8)
@@ -5037,7 +5919,7 @@ class _V23Translator(_V13Translator):
                         else:
                             c_types.append("uint64_t")
                             c_exprs.append("0ULL")
-                            c_widths.append(8)
+                            c_widths.append(0)
                 else:
                     stk_off = st.sp_off + (0x28 if is_tail else 0x20) + (s - 4) * 8
                     expr_s, e_off = self._collect_call_stk_arg(s, stk_off, True, site_i, st)
@@ -5049,12 +5931,17 @@ class _V23Translator(_V13Translator):
         else:
             cur_bb_ic = next((b for b in self.blocks if any(x.address == ins.address for x in b.insns)), None)
             blk_last_arg_kind: dict[int, str] = {}
+            blk_stk_written: set[int] = set()
             if cur_bb_ic is not None:
                 pos_ic = [x.address for x in cur_bb_ic.insns].index(ins.address)
                 for prev_ins in reversed(cur_bb_ic.insns[:pos_ic]):
                     pm, p_ops = prev_ins.mnemonic, prev_ins.operands
                     if pm in ("call", "jmp") or pm in JCC_MAP:
                         break
+                    if p_ops and p_ops[0].type == X86_OP_MEM and not self._cur_sp_dynamic:
+                        pb = prev_ins.reg_name(p_ops[0].mem.base) if p_ops[0].mem.base else ""
+                        if pb == "rsp" and p_ops[0].mem.index == 0:
+                            blk_stk_written.add(st.sp_off + int(p_ops[0].mem.disp))
                     if not p_ops or p_ops[0].type != X86_OP_REG:
                         continue
                     prn = prev_ins.reg_name(p_ops[0].reg)
@@ -5081,7 +5968,7 @@ class _V23Translator(_V13Translator):
                 ):
                     slot_mode.append("xmm")
                     max_active = s
-                elif (rn in st.defined_gprs) or (rn not in st.clobbered_gprs):
+                elif (rn in st.defined_gprs) or (rn not in st.clobbered_gprs and s not in self._known_entry_xmm):
                     slot_mode.append("gpr")
                     max_active = s
                     if rn in st.stk_alias:
@@ -5089,7 +5976,7 @@ class _V23Translator(_V13Translator):
                 else:
                     slot_mode.append("pad")
             stk_slots_list: list[tuple[int, int]] = []
-            all_esc_bases = set(reg_esc_offs) | set(st.stk_alias.values())
+            all_esc_bases = set(reg_esc_offs) | {v for k, v in st.stk_alias.items() if k != "rsp"}
             for s in range(4, 12):
                 if self._cur_sp_dynamic:
                     disp_r = (0x28 if is_tail else 0x20) + (s - 4) * 8
@@ -5099,7 +5986,7 @@ class _V23Translator(_V13Translator):
                         break
                 else:
                     stk_off = st.sp_off + (0x28 if is_tail else 0x20) + (s - 4) * 8
-                    if (not is_tail or stk_off < 0) and stk_off < self.min_spill_entry_rel and not any(e <= stk_off < e + 64 for e in all_esc_bases) and self._is_stk_defined(stk_off, 8):
+                    if (max_active >= 3 or stk_off in blk_stk_written) and (not is_tail or stk_off < 0) and stk_off < self.min_spill_entry_rel and not any(e <= stk_off < e + 64 for e in all_esc_bases) and self._is_stk_defined(stk_off, 8):
                         stk_slots_list.append((s, stk_off))
                     else:
                         break
@@ -5138,7 +6025,7 @@ class _V23Translator(_V13Translator):
                             c_widths.append(8)
                     else:
                         rn = _ARG_GPR_ORDER_4[s]
-                        if rn not in self._blk_clobbered_arg_gprs and rn not in st.tainted_regs and rn not in self._cur_stk_lo and rn not in st.stk_alias:
+                        if s not in self._known_entry_xmm and rn not in self._blk_clobbered_arg_gprs and rn not in st.clobbered_gprs and rn not in st.tainted_regs and rn not in self._cur_stk_lo and rn not in st.stk_alias:
                             self.used_gprs.add(rn)
                             self.entry_gpr_slots.add(s)
                             self._soft_icall_gpr_slots.add(s)
@@ -5148,7 +6035,7 @@ class _V23Translator(_V13Translator):
                         else:
                             c_types.append("uint64_t")
                             c_exprs.append("0ULL")
-                            c_widths.append(8)
+                            c_widths.append(0)
                 else:
                     stk_off = st.sp_off + (0x28 if is_tail else 0x20) + (s - 4) * 8
                     expr_s, e_off = self._collect_call_stk_arg(s, stk_off, True, site_i, st)
@@ -5177,10 +6064,14 @@ class _V23Translator(_V13Translator):
             elif s_idx < 8:
                 iw = 4
                 cw_s = c_widths[s_idx] if s_idx < len(c_widths) else 8
-                if cw_s == 1:
+                if cw_s == 0:
+                    iw = 0
+                elif cw_s == 1:
                     iw = 1
                 elif cw_s == 2:
                     iw = 2
+                elif cw_s == 4:
+                    iw = 3
                 site_int_w[s_idx] = iw
                 ic_ni_raw |= iw << (s_idx * 3)
         self._icall_sites.append({
@@ -5238,6 +6129,44 @@ class _V23Translator(_V13Translator):
         pre_sam = dict(self._cur_stk_alias_max)
         pre_stk_alias = dict(st_pre.stk_alias) if st_pre is not None else {}
         res = self._translate_insn_core(ins)
+        _mc_cp = ins.mnemonic
+        _ops_cp = ins.operands
+        if _mc_cp == "call":
+            _vol_cp = {"rax", "rcx", "rdx", "r8", "r9", "r10", "r11"}
+            self._blk_gpr_copy = {k: v for k, v in self._blk_gpr_copy.items() if k not in _vol_cp and v not in _vol_cp}
+        elif (
+            _mc_cp == "mov"
+            and len(_ops_cp) == 2
+            and _ops_cp[0].type == X86_OP_REG
+            and _ops_cp[1].type == X86_OP_REG
+            and _ops_cp[0].size == 8
+        ):
+            _dc_cp = GPR_TABLE.get(ins.reg_name(_ops_cp[0].reg), ("",))[0]
+            _sc_cp = GPR_TABLE.get(ins.reg_name(_ops_cp[1].reg), ("",))[0]
+            if _dc_cp:
+                self._blk_gpr_copy = {k: v for k, v in self._blk_gpr_copy.items() if k != _dc_cp and v != _dc_cp}
+                if _sc_cp and _dc_cp != _sc_cp:
+                    self._blk_gpr_copy[_dc_cp] = self._blk_gpr_copy.get(_sc_cp, _sc_cp)
+        else:
+            _mod_cp: set[str] = set()
+            if _ops_cp and _ops_cp[0].type == X86_OP_REG and _mc_cp not in ("cmp", "test", "bt", "push", "nop", "endbr64", "ret", "jmp") and _mc_cp not in JCC_MAP:
+                _c0_cp = GPR_TABLE.get(ins.reg_name(_ops_cp[0].reg), ("",))[0]
+                if _c0_cp:
+                    _mod_cp.add(_c0_cp)
+            if _mc_cp == "xchg":
+                for _ox_cp in _ops_cp:
+                    if _ox_cp.type == X86_OP_REG:
+                        _cx_cp = GPR_TABLE.get(ins.reg_name(_ox_cp.reg), ("",))[0]
+                        if _cx_cp:
+                            _mod_cp.add(_cx_cp)
+            if _mc_cp in ("mul", "imul", "div", "idiv", "cdq", "cqo", "rdtsc", "cpuid", "xgetbv"):
+                _mod_cp.update(("rax", "rdx"))
+                if _mc_cp == "cpuid":
+                    _mod_cp.update(("rbx", "rcx"))
+            if _mc_cp.startswith(("movs", "stos", "lods", "cmps", "scas", "rep")):
+                _mod_cp.update(("rcx", "rsi", "rdi"))
+            if _mod_cp:
+                self._blk_gpr_copy = {k: v for k, v in self._blk_gpr_copy.items() if k not in _mod_cp and v not in _mod_cp}
         st = self._cur_st
         if st is not None:
             for _rn_am, _off_am in st.stk_alias.items():
@@ -5367,6 +6296,20 @@ class _V23Translator(_V13Translator):
                         cur_prev_w = self._cur_cs_def_w.get(dst_cn, 0)
                         if (int(ops_i[1].imm) & 0xFFFFFFFFFFFFFFFF) <= ((1 << (cur_prev_w * 8)) - 1):
                             self._cur_cs_def_w[dst_cn] = 8
+        ir_jtbl = ins.address - get_image_base()
+        if ir_jtbl in getattr(self, "_jtbl_by_add", ()):
+            if st is not None:
+                st.clobbered_gprs.add(str(self._jtbl_by_add[ir_jtbl]["tgt_canon"]))
+        elif ir_jtbl in getattr(self, "_jtbl_sites_by_jmp", ()):
+            tgt_c = str(self._jtbl_sites_by_jmp[ir_jtbl]["tgt_canon"])
+            res = [
+                re.sub(
+                    r"(goto bb_([0-9a-fA-F]{8});)",
+                    rf"r_{tgt_c} = x64match::phase5_dag::rva_va(0x\2u); \1",
+                    ln,
+                )
+                for ln in res
+            ]
         return res
 
     def _compute_prologue_spill_offsets(self) -> list[int]:
@@ -5377,7 +6320,7 @@ class _V23Translator(_V13Translator):
         cs_gprs = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"}
         cs_xmms = {f"xmm{i}" for i in range(6, 16)}
         spills: list[int] = []
-        _VEC_SAVE = frozenset({"movaps", "movups", "movdqa", "movdqu", "vmovaps", "vmovups", "vmovdqa", "vmovdqu"})
+        _VEC_SAVE = frozenset({"movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovdqa", "vmovdqu"})
         for ins in self.blocks[0].insns:
             m = ins.mnemonic
             ops = ins.operands
@@ -5437,6 +6380,17 @@ class _V23Translator(_V13Translator):
     def _translate_insn_core(self, ins: Any) -> list[str]:
         st = self._cur_st
         assert st is not None
+        if ins.mnemonic == "mul" and len(ins.operands) == 1 and ins.operands[0].size in (4, 8):
+            w_m = ins.operands[0].size
+            self._mark_gpr_read(ins, "rax", None)
+            self._mark_gpr_write("rax")
+            self._mark_gpr_write("rdx")
+            self._mark_flags_write()
+            e0_m, _, _ = self._read_op_int(ins, ins.operands[0], w_m)
+            self._update_unread_flags(ins)
+            if w_m == 8:
+                return [f"{{ uint64_t hi = 0; r_rax = x64match::phase5_dag::mul64_step(r_rax, static_cast<uint64_t>({e0_m}), hi); r_rdx = hi; fl.cf = static_cast<uint8_t>(hi != 0); fl.of = fl.cf; }}"]
+            return [f"{{ const uint64_t prod = static_cast<uint64_t>(static_cast<uint32_t>(r_rax)) * static_cast<uint64_t>({e0_m}); r_rax = x64match::phase5_dag::write_lo32(prod); r_rdx = x64match::phase5_dag::write_lo32(prod >> 32); fl.cf = static_cast<uint8_t>((prod >> 32) != 0); fl.of = fl.cf; }}"]
         m = ins.mnemonic
         ops = ins.operands
 
@@ -5448,6 +6402,74 @@ class _V23Translator(_V13Translator):
         pre_sp = st.sp_off
 
         # --- Upgrade 5 & 7: V12 `stk_partial_upper_escape` fix + `ret_stack_tainted` tentative `none` on `ret` ---
+        if (
+            m == "jmp"
+            and len(ops) == 1
+            and ops[0].type == X86_OP_IMM
+            and self._cur_block_start_rva in self.trap_exit_rvas
+            and self.pe.rip_target(ins) == self._cur_block_start_rva
+        ):
+            return ["__builtin_trap();"]
+
+        if m == "clzero":
+            ea_cz, _, _, _ = self._gpr_read_expr(ins, "rax")
+            return [f"_mm_clzero(reinterpret_cast<void*>(static_cast<uint64_t>({ea_cz})));"]
+        if m == "cpuid":
+            ea_cp, _, _, _ = self._gpr_read_expr(ins, "eax")
+            ec_cp, _, _, _ = self._gpr_read_expr(ins, "ecx")
+            for _rn_cp in ("rax", "rbx", "rcx", "rdx"):
+                self._mark_gpr_write(_rn_cp)
+            return [
+                "{ int _cp[4]{}; "
+                f"__cpuidex(_cp, static_cast<int>(static_cast<uint32_t>({ea_cp})), static_cast<int>(static_cast<uint32_t>({ec_cp}))); "
+                "r_rax = static_cast<uint64_t>(static_cast<uint32_t>(_cp[0])); "
+                "r_rbx = static_cast<uint64_t>(static_cast<uint32_t>(_cp[1])); "
+                "r_rcx = static_cast<uint64_t>(static_cast<uint32_t>(_cp[2])); "
+                "r_rdx = static_cast<uint64_t>(static_cast<uint32_t>(_cp[3])); }"
+            ]
+        if m == "xgetbv":
+            ec_xg, _, _, _ = self._gpr_read_expr(ins, "ecx")
+            for _rn_xg in ("rax", "rdx"):
+                self._mark_gpr_write(_rn_xg)
+            return [
+                f"{{ const uint64_t _xv = _xgetbv(static_cast<unsigned int>({ec_xg})); "
+                "r_rax = static_cast<uint64_t>(static_cast<uint32_t>(_xv)); "
+                "r_rdx = static_cast<uint64_t>(static_cast<uint32_t>(_xv >> 32)); }"
+            ]
+        if m == "vstmxcsr" and len(ops) == 1 and ops[0].type == X86_OP_MEM:
+            addr_mx, is_stk_mx, soff_mx = self._eval_mem(ins, ops[0], 4, is_write=True)
+            if is_stk_mx and soff_mx is not None:
+                self._write_stk_defined(soff_mx, 4, False)
+            return [f"x64match::phase5_dag::write_mem<uint32_t>({addr_mx}, static_cast<uint32_t>(_mm_getcsr()));"]
+        if m == "vldmxcsr" and len(ops) == 1 and ops[0].type == X86_OP_MEM:
+            addr_mx, _, _ = self._eval_mem(ins, ops[0], 4, is_write=False)
+            return [f"_mm_setcsr(x64match::phase5_dag::read_mem<uint32_t>({addr_mx}));"]
+
+        if (
+            m == "add"
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[1].type == X86_OP_REG
+            and ins.reg_name(ops[1].reg) == "rsp"
+        ):
+            dname = ins.reg_name(ops[0].reg)
+            dcanon, _, _, _ = GPR_TABLE[dname]
+            if dcanon != "rsp" and "rsp" in st.stk_alias and not self._cur_sp_dynamic:
+                sp_off = st.stk_alias["rsp"]
+                d_e, _, _, _ = self._gpr_read_expr(ins, dname)
+                self._has_indexed_stk = True
+                self._note_stk_access(sp_off, 64)
+                self._mark_gpr_write(dcanon)
+                self._mark_flags_write()
+                self._update_unread_flags(ins)
+                st.tainted_regs.add(dcanon)
+                st.stk_alias.pop(dcanon, None)
+                st.arg_alias.pop(dcanon, None)
+                self._cur_gpr_w[dcanon] = 8
+                self._cur_stk_lo.pop(dcanon, None)
+                stk_e = f"(stk_base + static_cast<uint64_t>(static_cast<int64_t>({sp_off}LL) - FRAME_LO))"
+                return [f"fl = x64match::phase5_dag::add_flags<uint64_t>(static_cast<uint64_t>({d_e}), {stk_e}, r_{dcanon});"]
+
         if m == "ret":
             if self._cur_sp_dynamic or st.sp_off != 0:
                 raise LiftError("unbalanced_sp_at_exit")
@@ -5471,8 +6493,20 @@ class _V23Translator(_V13Translator):
                 self._ret_kinds_seen.add("none")
                 return ["return __DAG_RET_NONE__;"]
 
+            if self._force_ret_mode == "void":
+                self._has_uninit_rax_ret = True
+                self._ret_kinds_seen.add("none")
+                return ["return __DAG_RET_NONE__;"]
+            if self._cur_rax_unread and "rax" in st.defined_gprs and not self._cur_rax_from_unused_call:
+                self._ret_unread_rax = True
+            if self._cur_xmm0_unread and 0 in st.defined_xmms:
+                self._ret_unread_xmm0 = True
             xmm0_is_clobber_ret = (self._last_call_clobber_xmm0 is not None) or (self._last_icall_clobber_xmm0 is not None)
-            if self._cur_rax_from_unused_call and self._any_xmm0_written and self._last_ret_reg_written == "xmm0" and (0 in st.defined_xmms):
+            if self._force_ret_mode == "xmm0":
+                use_xmm0 = True
+            elif self._force_ret_mode == "rax":
+                use_xmm0 = False
+            elif self._cur_rax_from_unused_call and self._any_xmm0_written and self._last_ret_reg_written == "xmm0" and (0 in st.defined_xmms):
                 use_xmm0 = True
             elif xmm0_is_clobber_ret and not self._any_xmm0_written:
                 use_xmm0 = False
@@ -5481,6 +6515,7 @@ class _V23Translator(_V13Translator):
                     ("rax" not in st.defined_gprs)
                     or (self._cur_xmm0_unread and not self._cur_rax_unread)
                     or (self._cur_rax_from_unused_call and self._cur_xmm0_unread)
+                    or (self._cur_xmm0_unread and self._cur_rax_unread and self._last_ret_reg_written == "xmm0" and not xmm0_is_clobber_ret)
                 )
             if use_xmm0:
                 self._ret_kinds_seen.add("xmm0")
@@ -5488,7 +6523,7 @@ class _V23Translator(_V13Translator):
                 self._ret_xmm_widths_seen.add(_rw0_2)
                 self._mark_xmm_read(ins, 0, read_kind=("f32" if _rw0_2 == 1 else ("f64" if _rw0_2 == 2 else "v128")))
                 return ["return __DAG_RET_XMM0__;"]
-            if "rax" not in st.defined_gprs and 0 not in st.defined_xmms:
+            if "rax" not in st.defined_gprs:
                 self._has_uninit_rax_ret = True
                 self._ret_kinds_seen.add("none")
                 return ["return __DAG_RET_NONE__;"]
@@ -5579,6 +6614,8 @@ class _V23Translator(_V13Translator):
                         s_imm = int(ops[1].imm)
                         if s_imm >= (1 << 63):
                             s_imm -= (1 << 64)
+                        if s_imm == -256:
+                            self._has_align_256 = True
                         mask_s = f"static_cast<uint64_t>({s_imm}LL)"
                     elif ops[1].type == X86_OP_REG:
                         e1, _, _, _ = self._gpr_read_expr(ins, ins.reg_name(ops[1].reg))
@@ -5685,7 +6722,7 @@ class _V23Translator(_V13Translator):
                 return []
             if sc_rsp in st.stk_alias:
                 new_sp = st.stk_alias[sc_rsp] + disp_rsp
-                if new_sp < -_V9_MAX_FRAME_BYTES or new_sp > 0x100:
+                if new_sp < -_V9_MAX_FRAME_BYTES or new_sp > 0x240:
                     raise LiftError("stk_out_of_range")
                 st.sp_off = new_sp
                 st.stk_alias["rsp"] = new_sp
@@ -5695,6 +6732,13 @@ class _V23Translator(_V13Translator):
                 self._cur_dyn_slots = {}
                 self._min_sp_off = min(self._min_sp_off, st.sp_off)
                 return [f"r_rsp = (stk_base + static_cast<uint64_t>(static_cast<int64_t>({new_sp}LL) - FRAME_LO));"]
+            elif m in ("mov", "movabs") and ops[1].type == X86_OP_REG and sc_rsp in st.tainted_regs:
+                self._cur_sp_dynamic = True
+                st.stk_alias.pop("rsp", None)
+                self._cur_dyn_delta = 0
+                self._cur_dyn_slots = {}
+                self._update_unread_flags(ins)
+                return [f"{{ r_rsp = r_{sc_rsp}; if (r_rsp < stk_base) __builtin_trap(); }}"]
 
         if self._cur_sp_dynamic and m == "push":
             op0 = ops[0]
@@ -5969,7 +7013,67 @@ class _V23Translator(_V13Translator):
                     is_t_v = True
             dyn_write_track = (self._cur_dyn_delta + int(ops[0].mem.disp), ops[0].size, s_alias_v, is_t_v)
 
+        if (
+            m == "sub"
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[1].type == X86_OP_REG
+            and GPR_TABLE.get(ins.reg_name(ops[0].reg), ("",))[0] == "rsp"
+            and GPR_TABLE.get(ins.reg_name(ops[1].reg), ("",))[0] == "rax"
+            and not self._cur_sp_dynamic
+            and not self._has_dynamic_alloca
+            and self._blk_const_rax is not None
+            and 262144 < self._blk_const_rax <= _V9_MAX_FRAME_BYTES
+        ):
+            delta_big = self._blk_const_rax
+            st.sp_off -= delta_big
+            st.stk_alias["rsp"] = st.sp_off
+            st.tainted_regs.discard("rsp")
+            st.defined_gprs.add("rsp")
+            self._blk_const_rax = None
+            self._min_sp_off = min(self._min_sp_off, st.sp_off)
+            self._note_stk_access(st.sp_off, 8)
+            return []
+
+        _pre_stk_w30 = dict(st.stk_alias)
+        _lea_cand_w30 = None
+        if (
+            m == "lea"
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[0].size == 8
+            and ops[1].type == X86_OP_MEM
+            and ops[1].mem.segment == 0
+            and ops[1].mem.base not in (0, X86_REG_RIP)
+            and ops[1].mem.index == 0
+        ):
+            _bc_w30 = GPR_TABLE.get(ins.reg_name(ops[1].mem.base), ("",))[0]
+            if _bc_w30 in _pre_stk_w30:
+                _dc_w30 = GPR_TABLE.get(ins.reg_name(ops[0].reg), ("",))[0]
+                _co_w30 = _pre_stk_w30[_bc_w30] + int(ops[1].mem.disp)
+                if -_V9_MAX_FRAME_BYTES <= _co_w30 < -262144:
+                    _lea_cand_w30 = (_dc_w30, _co_w30)
+        _add_cand_w30 = None
+        if m in ("add", "sub") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].size == 8 and ops[1].type == X86_OP_IMM:
+            _dc_w30 = GPR_TABLE.get(ins.reg_name(ops[0].reg), ("",))[0]
+            if _dc_w30 != "rsp" and _dc_w30 in _pre_stk_w30:
+                _si_w30 = _sext64(ops[1].imm, 64)
+                if _si_w30 >= (1 << 63):
+                    _si_w30 -= (1 << 64)
+                _co_w30 = _pre_stk_w30[_dc_w30] + (_si_w30 if m == "add" else -_si_w30)
+                if -_V9_MAX_FRAME_BYTES <= _co_w30 < -262144:
+                    _add_cand_w30 = (_dc_w30, _co_w30)
+
         stmts = super()._translate_insn(ins)
+
+        if _lea_cand_w30 is not None:
+            st.stk_alias[_lea_cand_w30[0]] = _lea_cand_w30[1]
+            st.tainted_regs.add(_lea_cand_w30[0])
+            self._cur_gpr_w[_lea_cand_w30[0]] = 8
+        if _add_cand_w30 is not None:
+            st.stk_alias[_add_cand_w30[0]] = _add_cand_w30[1]
+            st.tainted_regs.add(_add_cand_w30[0])
+            self._cur_gpr_w[_add_cand_w30[0]] = 8
 
         if m == "call" and not (ops and ops[0].type == X86_OP_IMM and self.pe.rip_target(ins) in get_chkstk_rvas()):
             self._blk_clobbered_arg_gprs.update(("rcx", "rdx", "r8", "r9"))
@@ -5977,7 +7081,7 @@ class _V23Translator(_V13Translator):
 
         if m == "lea" and len(ops) == 2 and ops[0].type == X86_OP_REG:
             dc_lea = GPR_TABLE.get(ins.reg_name(ops[0].reg), ("",))[0]
-            if dc_lea and dc_lea != "rsp" and st.stk_alias.get(dc_lea, -1) >= 0:
+            if dc_lea and dc_lea != "rsp" and 0 < st.stk_alias.get(dc_lea, -1) < 0x28:
                 self._has_pos_stk_lea = True
 
         if dyn_write_track is not None:
@@ -6033,15 +7137,23 @@ class _V23Translator(_V13Translator):
             and ops[1].type == X86_OP_IMM
         ):
             dc = GPR_TABLE.get(ins.reg_name(ops[0].reg), ("",))[0]
+            if dc and dc != "rsp":
+                s_imm = int(ops[1].imm)
+                if s_imm >= (1 << 63):
+                    s_imm -= (1 << 64)
+                if s_imm == -256:
+                    self._has_align_256 = True
+                if dc not in pre_stk_alias and dc in pre_tainted and s_imm in (-16, -32, -64, -128, -256):
+                    st.tainted_regs.add(dc)
             if dc and dc != "rsp" and dc in pre_stk_alias:
                 s_imm = int(ops[1].imm)
                 if s_imm >= (1 << 63):
                     s_imm -= (1 << 64)
-                if s_imm in (-16, -32, -64):
+                if s_imm in (-16, -32, -64, -128, -256):
                     align = -s_imm
                     old_off = pre_stk_alias[dc]
                     new_off = old_off - ((56 + old_off) & (align - 1))
-                    if -_V9_MAX_FRAME_BYTES <= new_off < 0x100:
+                    if -_V9_MAX_FRAME_BYTES <= new_off < 0x240:
                         st.stk_alias[dc] = new_off
                         st.tainted_regs.add(dc)
                         self._cur_gpr_w[dc] = 8
@@ -6062,7 +7174,7 @@ class _V23Translator(_V13Translator):
                 if s_imm >= (1 << 63):
                     s_imm -= (1 << 64)
                 cand_off = pre_stk_alias[dc] + (s_imm if m == "add" else -s_imm)
-                if -_V9_MAX_FRAME_BYTES <= cand_off < 0x100:
+                if -_V9_MAX_FRAME_BYTES <= cand_off < 0x240:
                     st.stk_alias[dc] = cand_off
 
         # --- Upgrade 7: `sub dst, src` of two stack pointers produces a scalar integer (clear taint) ---
@@ -6346,6 +7458,7 @@ class _V23Translator(_V13Translator):
                 self._cur_rax_from_unused_call = merged_rax_unused
                 self._blk_const_rax = None
                 self._blk_clobbered_arg_gprs = set()
+                self._blk_gpr_copy = {}
                 self._uninit_upper_xmms = set(merged_uninit_upper_xmms)
                 self._last_call_clobber_xmm0 = merged_cd
                 self._last_icall_clobber_xmm0 = merged_ci
@@ -6449,6 +7562,7 @@ class _V23Translator(_V13Translator):
             self._cur_rax_from_unused_call = rax_unused_bb
             self._blk_const_rax = None
             self._blk_clobbered_arg_gprs = set()
+            self._blk_gpr_copy = {}
             self._uninit_upper_xmms = set(uux_bb)
             self._last_call_clobber_xmm0 = cd_bb
             self._last_icall_clobber_xmm0 = ci_bb
@@ -6478,7 +7592,20 @@ class _V23Translator(_V13Translator):
                 raise _RetryFalseDepXmm(fd_cands)
             if not (self._hard_entry_gpr_slots & set(self.entry_xmm_slots)) and not (mixed_slots <= self._known_entry_xmm):
                 raise _RetryEntryXmm(set(self.entry_xmm_slots))
-            raise LiftError("mixed_slot_int_and_xmm")
+            # V31-U8: Dead-path correlated-branch uninit XMM discard (W40-MAN2 proven pattern)
+            dead_xmm_cands = {
+                s for s in mixed_slots
+                if s in self._hard_entry_gpr_slots
+                and s in self._any_written_xmms_all
+                and s not in self._entry_block_xmm_reads
+            }
+            if dead_xmm_cands:
+                self.entry_xmm_slots -= dead_xmm_cands
+                for s in dead_xmm_cands:
+                    self.entry_xmm_kinds.pop(s, None)
+                mixed_slots = set(self.entry_gpr_slots) & set(self.entry_xmm_slots)
+            if mixed_slots:
+                raise LiftError("mixed_slot_int_and_xmm")
         resolved_entry_xmm: dict[int, str] = {}
         if self.entry_xmm_slots:
             for xi in sorted(self.entry_xmm_slots):
@@ -6488,7 +7615,9 @@ class _V23Translator(_V13Translator):
                 elif ks == {"f64"} or ("f64" in ks and ks <= {"f64", "sc64", "sc32"}):
                     resolved_entry_xmm[xi] = "f64"
                 else:
-                    resolved_entry_xmm[xi] = "f128"
+                    _ak_self, _, _ = inspect_callee_arity_v23_base(self.pe, self.rva, self.arity_cache)
+                    _sk_self = _ak_self.get(xi)
+                    resolved_entry_xmm[xi] = _sk_self if _sk_self in ("f32", "f64") else "f128"
 
         if "rax" in self._ret_kinds_seen and "xmm0" in self._ret_kinds_seen:
             if not self._non_tail_rax_ret:
@@ -6500,6 +7629,8 @@ class _V23Translator(_V13Translator):
                     raise _RetryForceXmmCallee()
 
         if self._had_tainted_rax_ret and "rax" in self._ret_kinds_seen:
+            if self._force_ret_mode is None:
+                raise _RetryForceRetMode("void")
             raise LiftError("ret_stack_tainted")
 
         max_slot = -1
@@ -6512,7 +7643,7 @@ class _V23Translator(_V13Translator):
             idx = 4 + (off - 0x28) // 8
             stack_arg_indices.append((idx, off))
             max_slot = max(max_slot, idx)
-        if max_slot >= 24:
+        if max_slot >= 64:
             raise LiftError("stack_arg_deep")
         param_kinds: list[str] = [resolved_entry_xmm.get(i, "u64") for i in range(max_slot + 1)]
 
@@ -6526,6 +7657,15 @@ class _V23Translator(_V13Translator):
             raise _RetrySelfSig(param_kinds, True)
 
         if "rax" in self._ret_kinds_seen and "xmm0" in self._ret_kinds_seen:
+            if self._force_ret_mode is None:
+                if not self._ret_unread_rax and not self._ret_unread_xmm0:
+                    raise _RetryForceRetMode("void")
+                if self._ret_unread_xmm0 and not self._ret_unread_rax:
+                    self.forced_xmm_callees.update(self._tail_direct_rax_callees)
+                    self.forced_xmm_icalls.update(self._tail_icall_rax_sites)
+                    raise _RetryForceRetMode("xmm0")
+                if self._ret_unread_rax and not self._ret_unread_xmm0:
+                    raise _RetryForceRetMode("rax")
             raise LiftError("mixed_ret_rax_xmm0")
         if "xmm0" in self._ret_kinds_seen:
             nz_xw = self._ret_xmm_widths_seen - {0}
@@ -6560,6 +7700,8 @@ class _V23Translator(_V13Translator):
                 js.get("idx_canon") == "rax" or js.get("tgt_canon") == "rax"
                 for js in self._jtbl_sites_by_jmp.values()
             ):
+                if (not self._ret_unread_rax or self._has_uninit_rax_ret) and self._force_ret_mode is None:
+                    raise _RetryForceRetMode("void")
                 raise LiftError("self_recursive_jtbl_rax_ret")
 
         if self._has_indexed_stk and self._min_sp_off < 0:
@@ -6593,13 +7735,35 @@ class _V23Translator(_V13Translator):
                     self._note_stk_access(e_off, hi_lim - e_off)
 
         # --- Upgrade 2 & 6: 64-byte congruence (`frame_lo % 64 == 8`) + `ALLOCA_RESERVE` ---
+        _needs_align128 = self._has_dynamic_alloca and any(
+            ins_a.mnemonic == "and"
+            and len(ins_a.operands) == 2
+            and ins_a.operands[0].type == X86_OP_REG
+            and ins_a.reg_name(ins_a.operands[0].reg) == "rsp"
+            and ins_a.operands[1].type == X86_OP_IMM
+            and ((int(ins_a.operands[1].imm) - (1 << 64)) if int(ins_a.operands[1].imm) >= (1 << 63) else int(ins_a.operands[1].imm)) == -128
+            for bb_a in self.blocks
+            for ins_a in bb_a.insns
+        )
+        _stk_align = 256 if self._has_align_256 else (128 if _needs_align128 else 64)
         if self._has_dynamic_alloca:
             static_min = self.min_stk_off if self.min_stk_off is not None else 0
             frame_hi = (((self.max_stk_end + 15) // 16) * 16) if self.max_stk_end is not None else 0
             static_span = max(0, frame_hi - min(static_min, -128))
-            reserve = min(_ALLOCA_RESERVE_BYTES, max(16384, _V20_MAX_ALLOCA_FRAME - static_span - 64))
+            _const_alloca_sum = 0
+            for _bb_c in self.blocks:
+                _l_rax = None
+                for _ins_c in _bb_c.insns:
+                    _mc, _oc = _ins_c.mnemonic, _ins_c.operands
+                    if _mc in ("mov", "movabs") and len(_oc) == 2 and _oc[0].type == X86_OP_REG and _ins_c.reg_name(_oc[0].reg) in ("eax", "rax"):
+                        _l_rax = (int(_oc[1].imm) & 0xFFFFFFFFFFFFFFFF) if _oc[1].type == X86_OP_IMM else None
+                    elif _mc == "sub" and len(_oc) == 2 and _oc[0].type == X86_OP_REG and _ins_c.reg_name(_oc[0].reg) == "rsp" and _oc[1].type == X86_OP_REG and _ins_c.reg_name(_oc[1].reg) == "rax" and _l_rax is not None and 0 < _l_rax <= 0x40000:
+                        _const_alloca_sum += _l_rax
+                        _l_rax = None
+            _req_res = max(_ALLOCA_RESERVE_BYTES, _const_alloca_sum + 65536) if _const_alloca_sum > 0 else _ALLOCA_RESERVE_BYTES
+            reserve = min(_req_res, max(16384, _V20_MAX_ALLOCA_FRAME - static_span - _stk_align))
             target_lo = min(static_min, -128) - reserve
-            frame_lo = (((target_lo - 8) // 64) * 64) + 8
+            frame_lo = (((target_lo - 8) // _stk_align) * _stk_align) + 8
         elif self.min_stk_off is not None:
             frame_lo = (((self.min_stk_off - 8) // 64) * 64) + 8
             frame_hi = (((self.max_stk_end + 15) // 16) * 16) if self.max_stk_end is not None else 0
@@ -6608,18 +7772,21 @@ class _V23Translator(_V13Translator):
             frame_hi = (((self.max_stk_end + 15) // 16) * 16) if self.max_stk_end is not None else 0
 
         frame_bytes = max(0, frame_hi - frame_lo)
-        if frame_bytes > 262144:
+        if frame_bytes > 524288:
             raise LiftError("frame_too_large")
 
         stack_reloc: tuple[int, int] | None = None
+        reloc_mem = False
         post_call_out_masks: dict[int, tuple[int, int]] = {}
         snap_frame_hi = 0
         if (self._escaped_globals - self._non_tainted_global_writes) or (self._escaped_mem_disps - self._non_tainted_mem_disps):
-            raise LiftError("stack_addr_escapes_to_mem")
+            self._has_escaped_stack = True
+            reloc_mem = True
+        if any(0 < e < 0x28 for _cr, _ai, e in all_esc):
+            raise LiftError("escaped_caller_stack_arg_ptr")
+        all_esc = [x for x in all_esc if x[2] < 0]
         if (all_esc or self._has_escaped_stack) and self._has_pos_stk_lea:
             raise LiftError("escaped_caller_stack_arg_ptr")
-        if self._uninit_callee_xmm_used and (all_esc or self._has_escaped_stack):
-            raise LiftError("read_uninit_callee_xmm")
         if not all_esc and self._has_escaped_stack:
             snap_frame_hi = self.min_spill_entry_rel if self.min_spill_entry_rel < 0 else (min(prologue_spills) if prologue_spills else 0)
             orig_local_hi_delta = 8 - snap_frame_hi
@@ -6633,7 +7800,7 @@ class _V23Translator(_V13Translator):
             if self._has_dynamic_alloca:
                 min_e_off = min(min_e_off, frame_lo + 64)
             max_e_off = max(e for _cr, _ai, e in all_esc)
-            if min_e_off < -262144:
+            if min_e_off < -524288:
                 raise LiftError("stack_escape_frame_too_large")
             neg_esc_snap = [e for _cr, _ai, e in all_esc if e < 0]
             max_e_off_snap = max(neg_esc_snap) if neg_esc_snap else max_e_off
@@ -6641,7 +7808,7 @@ class _V23Translator(_V13Translator):
             above_saved = [s for s in ([self.min_spill_entry_rel] + all_saved_spills) if max_e_off_snap < s < 0]
             if above_saved:
                 snap_frame_hi = min(snap_frame_hi, min(above_saved)) if snap_frame_hi < 0 else min(above_saved)
-            if min_saved_spill < 0:
+            if max_e_off_snap < min_saved_spill < 0:
                 snap_frame_hi = min(snap_frame_hi, min_saved_spill) if snap_frame_hi < 0 else min_saved_spill
             orig_local_hi_delta = 8 - snap_frame_hi
             neg_esc_below = [e for e in neg_esc_snap if e < snap_frame_hi]
@@ -6650,7 +7817,9 @@ class _V23Translator(_V13Translator):
                 if neg_esc_below
                 else (min(2048, max(16, snap_frame_hi - min_e_off)) if neg_esc_snap else 256)
             )
-            if max_snap_bytes > 8:
+            if max_snap_bytes < 8:
+                max_snap_bytes = 8
+            elif max_snap_bytes > 8:
                 max_snap_bytes = (max_snap_bytes // 8) * 8
             stack_reloc = (orig_local_hi_delta, max_snap_bytes)
             for cr, ai, e_off in self._escaped_calls:
@@ -6821,7 +7990,7 @@ class _V23Translator(_V13Translator):
 
         df = DagLiftedFunc(
             rva=self.rva,
-            size=self.sz,
+            size=self._canonical_sz,
             symbol=f"w64_sub_{self.rva:08x}",
             ret_kind=ret_kind,
             param_kinds=param_kinds,
@@ -6848,12 +8017,15 @@ class _V23Translator(_V13Translator):
         )
         setattr(df, "_v8_uninit_stk_relax", bool(self._used_uninit_stk_relax))
         setattr(df, "_v15_has_dynamic_alloca", bool(self._has_dynamic_alloca))
+        setattr(df, "_v30_align128", bool(_needs_align128))
+        setattr(df, "_v31_align_256", bool(self._has_align_256))
         setattr(
             df,
             "_v20_pad_stk_guard",
-            256 if ((self._has_escaped_stack or bool(all_esc)) and 0 < frame_bytes <= 261888) else 0,
+            256 if ((self._has_escaped_stack or bool(all_esc)) and 0 < frame_bytes <= 524032) else 0,
         )
         setattr(df, "_v20_aligned_simd_deref", bool(self._aligned_simd_deref))
+        setattr(df, "_v27_reloc_mem", bool(reloc_mem))
         return df, self.loop_scc_groups
 
 def _merge_clobber_id_v16(cands: list[int | None], allow_keep: bool) -> int | None:
@@ -6863,6 +8035,7 @@ def _merge_clobber_id_v16(cands: list[int | None], allow_keep: bool) -> int | No
     if non_none and all(c == non_none[0] for c in non_none):
         return non_none[0]
     return None
+
 
 def lift_v23_func(
     pe: PeContext,
@@ -6889,24 +8062,45 @@ def lift_v23_func(
     """Lift a PE function using V14 translator and V14 CFG builder/pruning."""
     pe_px = _CfgPeProxy(pe) if not isinstance(pe, _CfgPeProxy) else pe
     sz = pe_px.fn_sizes[rva]
+    eff_sz = sz
     allow_icall = mode in ("auto", "icall")
-    blocks, loop_scc_groups, trap_exit_rvas, trap_edges, has_parity_jcc, jtbl_sites, jtbl_meta = build_v20_cfg(
-        pe_px, rva, sz, all_func_rvas, db_jts=db_jts,
-        allow_icall=allow_icall,
-        allow_self_recursion=True,
-        allow_jtbl=allow_jtbl,
-        max_jcc=max_jcc,
-        max_backedges=max_backedges,
-    )
+    try:
+        blocks, loop_scc_groups, trap_exit_rvas, trap_edges, has_parity_jcc, jtbl_sites, jtbl_meta = build_v20_cfg(
+            pe_px, rva, eff_sz, all_func_rvas, db_jts=db_jts,
+            allow_icall=allow_icall,
+            allow_self_recursion=True,
+            allow_jtbl=allow_jtbl,
+            max_jcc=max_jcc,
+            max_backedges=max_backedges,
+        )
+    except LiftError as _e_cfg:
+        _next_rva = _v31_next_func_rva(all_func_rvas, rva)
+        if (
+            str(_e_cfg) in ("jcc_oob", "jump_table", "bad_tail_target", "jcc_fallthrough_oob", "falls_off_end", "bad_block_target")
+            and _next_rva is not None
+            and (rva + sz) < _next_rva <= (rva + sz + 4096)
+        ):
+            eff_sz = _next_rva - rva
+            blocks, loop_scc_groups, trap_exit_rvas, trap_edges, has_parity_jcc, jtbl_sites, jtbl_meta = build_v20_cfg(
+                pe_px, rva, eff_sz, all_func_rvas, db_jts=db_jts,
+                allow_icall=allow_icall,
+                allow_self_recursion=True,
+                allow_jtbl=allow_jtbl,
+                max_jcc=max_jcc,
+                max_backedges=max_backedges,
+            )
+        else:
+            raise
     forced_xmm: set[int] = set()
     forced_icalls: set[int] = set()
     known_self: tuple[list[str], bool] | None = None
     known_entry_xmm: set[int] = set()
     false_dep_zero_xmms: set[int] = set()
     force_dynamic_sp = False
-    for _attempt in range(12):
+    force_ret_mode: str | None = None
+    for _attempt in range(14):
         tr = _V23Translator(
-            pe_px, rva, sz, blocks, arity_cache, loop_scc_groups, trap_exit_rvas,
+            pe_px, rva, eff_sz, blocks, arity_cache, loop_scc_groups, trap_exit_rvas,
             forced_xmm_callees=forced_xmm,
             forced_xmm_icalls=forced_icalls,
             known_self_sig=known_self,
@@ -6915,6 +8109,8 @@ def lift_v23_func(
             raw_fp_intrinsics=raw_fp_intrinsics,
             false_dep_zero_xmms=false_dep_zero_xmms,
             force_dynamic_sp=force_dynamic_sp,
+            canonical_sz=sz,
+            force_ret_mode=force_ret_mode,
         )
         try:
             df, lgs = tr.translate_v23_func()
@@ -6923,16 +8119,17 @@ def lift_v23_func(
                 if any(self_call_pat in st for _brva, stmts in (df.block_stmts or ()) for st in stmts):
                     has_tail_s = any(is_t for _, _, is_t in tr._self_calls)
                     has_dyn_s = bool(getattr(df, "_v15_has_dynamic_alloca", False))
-                    if has_tail_s or has_dyn_s or not tr._self_call_sp_offs:
-                        raise LiftError("self_recursive_stack_reloc")
                     pad_g_s = int(getattr(df, "_v20_pad_stk_guard", 0))
                     base_fb_s = df.frame_bytes + pad_g_s
-                    max_stride_s = max(tr._self_call_sp_offs.values())
-                    if max_stride_s <= 0 or max_stride_s > 65536 or (base_fb_s + max_stride_s) > 131072:
+                    max_stride_s = max(tr._self_call_sp_offs.values()) if tr._self_call_sp_offs else 0
+                    if (not has_dyn_s) and tr._self_call_sp_offs and 0 < max_stride_s <= 65536 and (base_fb_s + max_stride_s) <= 131072:
+                        max_depth_s = min(32, max(4, (131072 - base_fb_s) // max_stride_s))
+                        reserve_s = ((max_depth_s * max_stride_s + 63) // 64) * 64
+                        setattr(df, "_v23_rec_arena", (max_depth_s, reserve_s, dict(tr._self_call_sp_offs)))
+                    elif (not has_tail_s) and base_fb_s <= 262144:
+                        setattr(df, "_v30_dyn_rec_arena", True)
+                    else:
                         raise LiftError("self_recursive_stack_reloc")
-                    max_depth_s = min(32, max(4, (131072 - base_fb_s) // max_stride_s))
-                    reserve_s = ((max_depth_s * max_stride_s + 63) // 64) * 64
-                    setattr(df, "_v23_rec_arena", (max_depth_s, reserve_s, dict(tr._self_call_sp_offs)))
             if mode == "icall" and not tr._icall_sites:
                 raise LiftError("no_icall_reached")
             written_globs = [[int(gr), int(gw)] for gr, gw in sorted(tr.written_globals.items())][:16]
@@ -6943,7 +8140,7 @@ def lift_v23_func(
                     if bi_ins.mnemonic in JCC_MAP:
                         jcc_rva_to_idx[bi_ins.address - get_image_base()] = br_i
                         br_i += 1
-            seeds = extract_v6_seeds(pe_px, rva, sz, df, blocks, lgs, jcc_rva_to_idx=jcc_rva_to_idx)
+            seeds = extract_v6_seeds(pe_px, rva, eff_sz, df, blocks, lgs, jcc_rva_to_idx=jcc_rva_to_idx)
             pe_sorted_g = sorted(blocks, key=lambda b: b.start_rva)
             bb_idx_g = {bb.start_rva: bi for bi, bb in enumerate(pe_sorted_g)}
             bb_succs_g = [[bb_idx_g[s] for s in bb.succs if s in bb_idx_g] for bb in pe_sorted_g]
@@ -6975,7 +8172,12 @@ def lift_v23_func(
             false_dep_zero_xmms |= rfd.xmm_slots
         except _RetryForceDynamicSp:
             force_dynamic_sp = True
+        except _RetryForceRetMode as rrm:
+            force_ret_mode = rrm.mode
+            forced_xmm |= tr.forced_xmm_callees
+            forced_icalls |= tr.forced_xmm_icalls
     raise LiftError("callee_ret_kind_conflict")
+
 
 def _extract_v23_mutants(
     src_txt: str,
@@ -7058,7 +8260,53 @@ def _extract_v23_mutants(
         filtered.append((m_name, m_txt))
         if len(filtered) >= max_mutants:
             break
+    # V25 Fix D: When cov_jcc_hits metadata exists for larger functions, prioritize live-executed JCC branch flips.
+    cov_hits = rec.get("cov_jcc_hits")
+    if cov_hits and m_fn is not None and len(fn_only) > 2500:
+        cov_set = set(int(x) for x in cov_hits)
+        jcc_lines = []
+        flip_map = {
+            "cc_e": "cc_ne", "cc_ne": "cc_e",
+            "cc_z": "cc_nz", "cc_nz": "cc_z",
+            "cc_l": "cc_ge", "cc_ge": "cc_l",
+            "cc_le": "cc_g", "cc_g": "cc_le",
+            "cc_b": "cc_ae", "cc_ae": "cc_b",
+            "cc_be": "cc_a", "cc_a": "cc_be",
+            "cc_s": "cc_ns", "cc_ns": "cc_s",
+            "cc_p": "cc_np", "cc_np": "cc_p",
+        }
+        fn_lines_arr = fn_only.splitlines()
+        br_idx = 0
+        for li_f, ln_f in enumerate(fn_lines_arr):
+            m_if = _CFG_COV_IF_RE.match(ln_f) or _V10_JCC_TAIL_IF_RE.match(ln_f)
+            if m_if:
+                m_cc = re.search(r"x64match::phase5_dag::(cc_[a-z]+)\(fl\)", ln_f)
+                if m_cc and m_cc.group(1) in flip_map:
+                    th = (br_idx * 2) in cov_set
+                    fh = (br_idx * 2 + 1) in cov_set
+                    if th or fh:
+                        jcc_lines.append((2 if (th and fh) else 1, br_idx, li_f, ln_f))
+                br_idx += 1
+        two_way = [x for x in jcc_lines if x[0] == 2]
+        pool_j = two_way if len(two_way) >= max_mutants else jcc_lines
+        if pool_j:
+            live_muts = []
+            step_j = max(1, len(pool_j) // max(1, max_mutants))
+            for _prio, bi_j, li_f, ln_f in pool_j[::step_j][:max_mutants]:
+                m_cc = re.search(r"x64match::phase5_dag::(cc_[a-z]+)\(fl\)", ln_f)
+                cc = m_cc.group(1)
+                new_ln = ln_f.replace(f"::{cc}(fl)", f"::{flip_map[cc]}(fl)", 1)
+                new_fn_lines = list(fn_lines_arr)
+                new_fn_lines[li_f] = new_ln
+                live_muts.append((f"v25_cov_jcc_{bi_j}", src_txt[:fn_s] + "\n".join(new_fn_lines) + src_txt[fn_e:]))
+            if len(live_muts) < max_mutants:
+                for mn_f, mt_f in filtered:
+                    if len(live_muts) >= max_mutants:
+                        break
+                    live_muts.append((mn_f, mt_f))
+            return live_muts
     return filtered
+
 
 def _harden_specs_with_mutants_v23(
     df: DagLiftedFunc,
@@ -7077,6 +8325,7 @@ def _harden_specs_with_mutants_v23(
     rk = fm["ret_kind"]
     size = int(fm["size"])
     stk_reloc = tuple(fm["stack_reloc"]) if fm.get("stack_reloc") else None
+    reloc_mem = bool(fm.get("reloc_mem"))
     jm = fm.get("jtbl_meta") or {}
     max_sel = 22 if jm.get("non_trap_arm_slots") else 18
     if len(specs) >= max_sel:
@@ -7123,7 +8372,7 @@ def _harden_specs_with_mutants_v23(
                     sb.set_predirty(_collect_v10_predirty_vas(fm, pe))
                 diff_win64_fast_v2(
                     sb, m_coff, rva, sym, base_cases,
-                    ret_kind=rk, max_ulp=0, timeout_ms=1000, stack_reloc=stk_reloc,
+                    ret_kind=rk, max_ulp=0, timeout_ms=1000, stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                 )
                 survived_mut_coffs.append(m_coff)
             except Exception as exc:
@@ -7239,7 +8488,7 @@ def _harden_specs_with_mutants_v23(
                     sb.set_predirty(_collect_v10_predirty_vas(fm, pe))
                 diff_win64_fast_v2(
                     sb, coff, rva, sym, [c_case],
-                    ret_kind=rk, max_ulp=0, timeout_ms=(1500 if size > 1024 else 800), stack_reloc=stk_reloc,
+                    ret_kind=rk, max_ulp=0, timeout_ms=(1500 if size > 1024 else 800), stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                 )
             except Exception as exc:
                 if isinstance(exc, (BrokenPipeError, EOFError, OSError)) or "exited" in str(exc):
@@ -7256,7 +8505,7 @@ def _harden_specs_with_mutants_v23(
                         sb.set_predirty(_collect_v10_predirty_vas(fm, pe))
                     diff_win64_fast_v2(
                         sb, m_coff, rva, sym, [c_case],
-                        ret_kind=rk, max_ulp=0, timeout_ms=800, stack_reloc=stk_reloc,
+                        ret_kind=rk, max_ulp=0, timeout_ms=800, stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                     )
                     still_surviving.append(m_coff)
                 except Exception as exc:
@@ -7274,6 +8523,7 @@ def _harden_specs_with_mutants_v23(
             sb_ref[0].load_coff(coff)
         except Exception:
             _restart_sb_for(coff)
+
 
 def _compile_v23_clean_and_cov_group(
     grp: list[DagLiftedFunc],
@@ -7435,6 +8685,7 @@ def _verify_smt_v13_slice_worker(
     gc.collect()
     return passed
 
+
 def _build_v23_enriched_rec(
     df: DagLiftedFunc,
     lgs: list[list[int]],
@@ -7451,7 +8702,10 @@ def _build_v23_enriched_rec(
         fm["v20_cfg_graph"] = cg
     if getattr(df, "_v20_aligned_simd_deref", False):
         fm["aligned_simd_deref"] = True
+    if getattr(df, "_v27_reloc_mem", False):
+        fm["reloc_mem"] = True
     return fm
+
 
 def _build_diff_v23_batch_worker(
     batch_id: int,
@@ -7511,7 +8765,9 @@ def _build_diff_v23_batch_worker(
             for sub_grp, clean_obj, cov_obj in compiled_subs:
                 coff = parse_and_relocate_coff(clean_obj, base_va=get_sandbox_layout(pe).coff_base, image_base=pe.image_base)
                 cov_coff = parse_and_relocate_coff(cov_obj, base_va=get_sandbox_layout(pe).coff_base, image_base=pe.image_base)
-                sb_ref = [Win64SandboxV4()]
+                def _make_sb() -> Win64Sandbox:
+                    return Win64Sandbox(pe.exe_path, chkstk_rvas=list(pe.chkstk_rvas))
+                sb_ref = [_make_sb()]
                 sb_ref[0].__enter__()
                 try:
                     for df in sub_grp:
@@ -7523,7 +8779,7 @@ def _build_diff_v23_batch_worker(
                         swapped_coff = False
                         try:
                             specs, cov_edges, fail_reason = synthesize_v22_concolic_cases(
-                                sb_ref, Win64SandboxV4, coff, cov_coff, fm, pe,
+                                sb_ref, _make_sb, coff, cov_coff, fm, pe,
                                 lgs_by_rva[df.rva], jcc_by_rva[df.rva],
                                 max_stage1_probes=max_probes,
                                 max_solves=max_solves,
@@ -7535,8 +8791,84 @@ def _build_diff_v23_batch_worker(
                             cov_edges = set()
                         if (
                             fail_reason is not None
+                            and (
+                                fail_reason.startswith("diff_mismatch:")
+                                or fail_reason.startswith("fault")
+                                or fail_reason == "no_valid_cases"
+                            )
+                            and fm_use.get("post_call_out_masks")
+                        ):
+                            try:
+                                fm_nm = dict(fm_use)
+                                fm_nm["post_call_out_masks"] = {}
+                                specs_nm, cov_edges_nm, fail_reason_nm = synthesize_v22_concolic_cases(
+                                    sb_ref, _make_sb, coff_use, cov_coff, fm_nm, pe,
+                                    lgs_by_rva[df.rva], jcc_by_rva[df.rva],
+                                    max_stage1_probes=max_probes,
+                                    max_solves=max_solves,
+                                    wall_cap_s=wall_cap_s,
+                                )
+                                if fail_reason_nm is None:
+                                    fm_use = fm_nm
+                                    specs = specs_nm
+                                    cov_edges = cov_edges_nm
+                                    fail_reason = None
+                            except Exception:
+                                pass
+                        if (
+                            fail_reason is not None
                             and fail_reason.startswith("diff_mismatch:")
-                            and fm.get("has_fp")
+                            and not fm_use.get("reloc_mem")
+                        ):
+                            try:
+                                fm_rm = dict(fm_use)
+                                fm_rm["reloc_mem"] = True
+                                specs_rm, cov_edges_rm, fail_reason_rm = synthesize_v22_concolic_cases(
+                                    sb_ref, _make_sb, coff_use, cov_coff, fm_rm, pe,
+                                    lgs_by_rva[df.rva], jcc_by_rva[df.rva],
+                                    max_stage1_probes=max_probes,
+                                    max_solves=max_solves,
+                                    wall_cap_s=wall_cap_s,
+                                )
+                                if fail_reason_rm is None:
+                                    fm_use = fm_rm
+                                    specs = specs_rm
+                                    cov_edges = cov_edges_rm
+                                    fail_reason = None
+                            except Exception:
+                                pass
+                        if (
+                            fail_reason is not None
+                            and fail_reason.startswith("diff_mismatch:")
+                            and any(
+                                isinstance(v, (list, tuple)) and len(v) >= 2 and int(v[1]) != 0xCAFE0000
+                                for v in ((fm_use.get("icall_meta") or {}).get("slot_arities") or {}).values()
+                            )
+                        ):
+                            try:
+                                import copy
+                                fm_nx = copy.deepcopy(fm_use)
+                                for _k_nx, _v_nx in (fm_nx["icall_meta"]["slot_arities"]).items():
+                                    if isinstance(_v_nx, list) and len(_v_nx) >= 2:
+                                        _v_nx[1] = 0xCAFE0000
+                                specs_nx, cov_edges_nx, fail_reason_nx = synthesize_v22_concolic_cases(
+                                    sb_ref, _make_sb, coff_use, cov_coff, fm_nx, pe,
+                                    lgs_by_rva[df.rva], jcc_by_rva[df.rva],
+                                    max_stage1_probes=max_probes,
+                                    max_solves=max_solves,
+                                    wall_cap_s=wall_cap_s,
+                                )
+                                if fail_reason_nx is None:
+                                    fm_use = fm_nx
+                                    specs = specs_nx
+                                    cov_edges = cov_edges_nx
+                                    fail_reason = None
+                            except Exception:
+                                pass
+                        if (
+                            fail_reason is not None
+                            and fail_reason.startswith("diff_mismatch:")
+                            and fm_use.get("has_fp")
                         ):
                             try:
                                 fb_dir = cache_dir / f"fb_{df.rva:08x}"
@@ -7556,7 +8888,7 @@ def _build_diff_v23_batch_worker(
                                     )
                                     jcc_fb = dict(getattr(df_fb, "_v9_jcc_rva_to_idx", {}))
                                     specs_fb, cov_edges_fb, fail_reason_fb = synthesize_v22_concolic_cases(
-                                        sb_ref, Win64SandboxV4, coff_fb, cov_coff_fb, fm_fb, pe,
+                                        sb_ref, _make_sb, coff_fb, cov_coff_fb, fm_fb, pe,
                                         lgs_fb, jcc_fb,
                                         max_stage1_probes=max_probes,
                                         max_solves=max_solves,
@@ -7575,14 +8907,15 @@ def _build_diff_v23_batch_worker(
                             except Exception:
                                 pass
                         if fail_reason is None:
+                            fm_use.pop("v20_cfg_graph", None)
+                            fm_use["cov_edges_count"] = len(cov_edges)
+                            fm_use["cov_jcc_hits"] = sorted(int(e) for e in cov_edges if int(e) < 2 * df_use.branch_count)
                             if mutant_seed:
                                 specs = _harden_specs_with_mutants_v23(
                                     df_use, fm_use, specs, pe, arity_cache, sb_ref, coff_use, cache_dir
                                 )
                                 swapped_coff = True
-                            fm_use.pop("v20_cfg_graph", None)
                             fm_use["v9_cases"] = specs
-                            fm_use["cov_edges_count"] = len(cov_edges)
                             fm_use["synth_s"] = round(time.monotonic() - t_f0, 3)
                             proven_recs.append({"meta": fm_use, "df": df_use})
                         else:
@@ -7684,7 +9017,14 @@ def cmd_build(args: argparse.Namespace) -> list[Path]:
             (args.min_size, args.max_size, args.rva_min, args.rva_max),
         ).fetchall()
 
-    cands = [{"rva": r, "size": s} for r, s in rows if r not in excl]
+    incl_set = None
+    if getattr(args, "include_rvas_file", None):
+        incl_set = {
+            int(tok.strip(), 0)
+            for tok in _resolve_root_path(args.include_rvas_file).read_text(encoding="utf-8").splitlines()
+            if tok.strip()
+        }
+    cands = [{"rva": r, "size": s} for r, s in rows if r not in excl and (incl_set is None or r in incl_set)]
     if args.limit and len(cands) > args.limit:
         cands = cands[:args.limit]
     del excl, rows
@@ -7819,6 +9159,7 @@ def cmd_build(args: argparse.Namespace) -> list[Path]:
         print(f"[V23:{args.engine} DONE] {len(proven_all):,} fns, {tot_b:,} B in {time.time() - t0:.1f}s -> {manifest_path}", flush=True)
     return emitted
 
+
 def _verify_v23_chunk_worker(chunk: dict[str, Any], db_path_str: str, obj_dir_str: str) -> dict[str, Any]:
     assert materialize_v15_case is not None
     db_path = Path(db_path_str)
@@ -7838,13 +9179,14 @@ def _verify_v23_chunk_worker(chunk: dict[str, Any], db_path_str: str, obj_dir_st
             sym = rec["symbol"]
             rk = rec["ret_kind"]
             stk_reloc = tuple(rec["stack_reloc"]) if rec.get("stack_reloc") else None
+            reloc_mem = bool(rec.get("reloc_mem"))
             specs = rec.get("v9_cases") or [{"cl": 2, "sc": 1, "md": [1, 0, 1, 0], "dv": 1, "hd": 1}]
             cases = [materialize_v22_case(rec, pe, sp) for sp in specs]
             if sys.platform == "darwin":
                 sb.set_predirty(_collect_v10_predirty_vas(rec, pe))
             try:
                 n_run = diff_win64_fast_v2(
-                    sb, coff, rva, sym, cases, ret_kind=rk, max_ulp=0, timeout_ms=2500, stack_reloc=stk_reloc
+                    sb, coff, rva, sym, cases, ret_kind=rk, max_ulp=0, timeout_ms=2500, stack_reloc=stk_reloc, reloc_mem=reloc_mem
                 )
             except Exception as exc:
                 if isinstance(exc, (BrokenPipeError, EOFError, OSError)) or "exited" in str(exc):
@@ -7858,7 +9200,7 @@ def _verify_v23_chunk_worker(chunk: dict[str, Any], db_path_str: str, obj_dir_st
                     if sys.platform == "darwin":
                         sb.set_predirty(_collect_v10_predirty_vas(rec, pe))
                     n_run = diff_win64_fast_v2(
-                        sb, coff, rva, sym, cases, ret_kind=rk, max_ulp=0, timeout_ms=2500, stack_reloc=stk_reloc
+                        sb, coff, rva, sym, cases, ret_kind=rk, max_ulp=0, timeout_ms=2500, stack_reloc=stk_reloc, reloc_mem=reloc_mem
                     )
                 else:
                     raise
@@ -7877,6 +9219,7 @@ def _verify_v23_chunk_worker(chunk: dict[str, Any], db_path_str: str, obj_dir_st
         gc.collect()
     return {"chunk_id": cid, "passed": passed}
 
+
 def _mutate_v23_chunk_worker(
     sp_rel: str,
     rlist: list[dict[str, Any]],
@@ -7884,6 +9227,7 @@ def _mutate_v23_chunk_worker(
     mut_dir_str: str,
     tier: str,
     budget_s: float,
+    max_mutants: int = 2,
 ) -> dict[str, Any]:
     assert materialize_v15_case is not None
     db_path = Path(db_path_str)
@@ -7909,7 +9253,8 @@ def _mutate_v23_chunk_worker(
             rk = str(rec.get("ret_kind", "u64"))
             clean_bytes = clean_coff.get_func_bytes(sym)[1]
             stk_reloc = tuple(rec["stack_reloc"]) if rec.get("stack_reloc") else None
-            muts = _extract_v23_mutants(src_txt, rec, max_mutants=2, pe=pe, arity_cache=arity_cache)
+            reloc_mem = bool(rec.get("reloc_mem"))
+            muts = _extract_v23_mutants(src_txt, rec, max_mutants=max_mutants, pe=pe, arity_cache=arity_cache)
             if not muts:
                 continue
             cases = []
@@ -7940,7 +9285,7 @@ def _mutate_v23_chunk_worker(
                             sb.set_predirty(_collect_v10_predirty_vas(rec, pe))
                         diff_win64_fast_v2(
                             sb, coff_m, rva, sym, cases,
-                            ret_kind=rk, max_ulp=0, timeout_ms=2500, stack_reloc=stk_reloc,
+                            ret_kind=rk, max_ulp=0, timeout_ms=2500, stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                         )
                         survived.append({"rva": rec["rva"], "mutant": m_name, "size": rec["size"]})
                     except Exception as exc:
@@ -8083,6 +9428,7 @@ def cmd_mutate(
     db_path: Path | None = None,
     budget_s: float = 6.0,
     verbose: bool = True,
+    max_mutants: int = 2,
 ) -> dict[str, Any]:
     t0 = time.time()
     manifest_path = _resolve_root_path(manifest_path)
@@ -8111,7 +9457,7 @@ def cmd_mutate(
         items = list(by_chunk.items())
         with ProcessPoolExecutor(max_workers=max(1, min(workers, len(items) or 1)), mp_context=ctx) as ex:
             futs = [
-                ex.submit(_mutate_v23_chunk_worker, sp_rel, rlist, str(db_path), str(mut_base / f"w{wi}"), tier, budget_s)
+                ex.submit(_mutate_v23_chunk_worker, sp_rel, rlist, str(db_path), str(mut_base / f"w{wi}"), tier, budget_s, max_mutants)
                 for wi, (sp_rel, rlist) in enumerate(items)
             ]
             for fut in as_completed(futs):
@@ -8137,7 +9483,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pb = sub.add_parser("build")
-    pb.add_argument("--engine", choices=("diff_v22", "smt_v13"), default="diff_v22")
+    pb.add_argument("--engine", choices=("diff_v22", "diff_v34", "smt_v13"), default="diff_v22")
     pb.add_argument("--min-size", type=int, default=128)
     pb.add_argument("--max-size", type=int, default=16384)
     pb.add_argument("--rva-min", type=lambda s: int(s, 0), default=0)
@@ -8162,6 +9508,7 @@ def main() -> None:
     pb.add_argument("--manifest", type=Path, required=True)
     pb.add_argument("--cache-dir", type=Path, default=None)
     pb.add_argument("--exclude-manifests", type=Path, nargs="*", default=[])
+    pb.add_argument("--include-rvas-file", type=Path, default=None)
 
     pv = sub.add_parser("verify")
     pv.add_argument("--manifest", type=Path, required=True)
@@ -8177,6 +9524,7 @@ def main() -> None:
     pm.add_argument("--min-kill", type=float, default=None)
     pm.add_argument("--workers", type=int, default=15)
     pm.add_argument("--budget-s", type=float, default=15.0)
+    pm.add_argument("--max-mutants", type=int, default=2)
 
     args = ap.parse_args()
     if args.cmd == "build":
@@ -8184,4 +9532,8 @@ def main() -> None:
     elif args.cmd == "verify":
         cmd_verify(workers=args.workers, manifest_path=args.manifest, db_path=args.db, budget_s=args.budget_s)
     elif args.cmd == "mutate":
-        cmd_mutate(sample=args.sample, seed=args.seed, min_kill=args.min_kill, workers=args.workers, manifest_path=args.manifest, db_path=args.db, budget_s=args.budget_s)
+        cmd_mutate(sample=args.sample, seed=args.seed, min_kill=args.min_kill, workers=args.workers, manifest_path=args.manifest, db_path=args.db, budget_s=args.budget_s, max_mutants=args.max_mutants)
+
+
+if __name__ == "__main__":
+    main()

@@ -48,6 +48,13 @@ x64port_crt_security_check_cookie:
 x64port_crt_dyn_tls_on_demand_init:
     retq
 
+# _guard_dispatch_icall_nop
+# Indirect CFG call dispatcher (`jmp rax`).
+.globl x64port_crt_guard_dispatch_icall_nop
+.balign 16
+x64port_crt_guard_dispatch_icall_nop:
+    jmpq    *%rax
+
 # Unimplemented function trap (used only when linked with `--mode=verified_only`).
 .globl x64port_unimplemented_trap
 .balign 16

@@ -417,6 +417,31 @@ class Win64Sandbox:
             hdr, args, temp_writes=temp_writes, mocks=mocks, xmm_override=xmm_override, include_stk_mock_fields=True
         )
 
+    def diff_pair_stk_mem(
+        self,
+        orig_va: int,
+        cand_va: int,
+        args: list[Any],
+        *,
+        orig_local_hi_delta: int = 8,
+        max_snap_bytes: int = 256,
+        ret_kind: str = "u64",
+        temp_writes: list[tuple[int, bytes]] | None = None,
+        mocks: list[Win64Mock] | None = None,
+        timeout_ms: int = 2000,
+        mxcsr_or: int = DEFAULT_MXCSR_OR,
+        mxcsr_clear: int = DEFAULT_MXCSR_CLEAR,
+        xmm_override: dict[int, bytes | Win64Float | Win64Double | Win64Vec4f] | None = None,
+    ) -> dict[str, Any]:
+        """Run orig_va vs cand_va with stack-frame + dirty non-stack heap/global stack-pointer relocation."""
+        hdr = (
+            f"DIFF_PAIR_STK_MEM {hex(orig_va)} {hex(cand_va)} {ret_kind} {timeout_ms} "
+            f"{hex(mxcsr_or)} {hex(mxcsr_clear)} {int(orig_local_hi_delta)} {int(max_snap_bytes)}"
+        )
+        return self._diff_pair_impl(
+            hdr, args, temp_writes=temp_writes, mocks=mocks, xmm_override=xmm_override, include_stk_mock_fields=True
+        )
+
     def call(
         self,
         target_va: int,
@@ -672,6 +697,7 @@ def diff_win64_fast(
     mxcsr_or: int = DEFAULT_MXCSR_OR,
     f32_write_ranges: list[tuple[int, int]] | None = None,
     stack_reloc: tuple[int, int] | None = None,
+    reloc_mem: bool = False,
 ) -> int:
     if max_ulp > 0 or not strict_nan_sign or not strict_zero_sign or f32_write_ranges:
         if stack_reloc is not None:
@@ -688,7 +714,8 @@ def diff_win64_fast(
     cand_va = coff.symbols[cand_sym]
     for ci, case in enumerate(cases):
         if stack_reloc is not None:
-            resp = sb.diff_pair_stk(
+            fn = sb.diff_pair_stk_mem if reloc_mem else sb.diff_pair_stk
+            resp = fn(
                 orig_va, cand_va, case.get("args", []),
                 orig_local_hi_delta=int(stack_reloc[0]),
                 max_snap_bytes=int(stack_reloc[1]),
@@ -699,7 +726,7 @@ def diff_win64_fast(
                 mxcsr_or=case.get("mxcsr_or", mxcsr_or),
                 xmm_override=case.get("xmm_override"),
             )
-            tag = "DIFF_PAIR_STK"
+            tag = "DIFF_PAIR_STK_MEM" if reloc_mem else "DIFF_PAIR_STK"
         else:
             resp = sb.diff_pair(
                 orig_va, cand_va, case.get("args", []),

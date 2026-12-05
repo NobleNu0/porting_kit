@@ -201,6 +201,13 @@ X64PORT_ASSETS_API int32_t x64port_rect_list_gs(
 
 X64PORT_ASSETS_API void x64port_free_bytes(uint8_t* ptr, size_t len);
 
+/* Validate and sign a DXIL container in place using Windows dxil.dll (IDxcValidator). */
+X64PORT_ASSETS_API int32_t x64port_validate_dxil(
+    uint8_t* dxil_ptr,
+    size_t   dxil_len,
+    char*    err_buf,
+    size_t   err_buf_len);
+
 /* ---- BCPack Texture Decompression ---- */
 
 /* Decode a BCPack stream (bc_format: 1, 3, 4, 5, 6, or 7) into linear BC blocks. */
@@ -211,6 +218,14 @@ X64PORT_ASSETS_API int32_t x64port_bcpack_decode(
     uint8_t*       dst_ptr,
     size_t         dst_len);
 
+/* Inflate raw deflate or zlib-wrapped compressed data into a caller-supplied buffer. */
+X64PORT_ASSETS_API int32_t x64port_zlib_decompress(
+    const uint8_t* src_ptr,
+    size_t         src_len,
+    uint8_t*       dst_ptr,
+    size_t         dst_len,
+    size_t*        out_written);
+
 /* ---- RDNA2 Texture Addressing & Detiling (Mesa AddrLib Gfx10Lib) ---- */
 
 X64PORT_ASSETS_API int32_t x64port_tex_layout_swizzle(
@@ -218,6 +233,13 @@ X64PORT_ASSETS_API int32_t x64port_tex_layout_swizzle(
     uint32_t  d3d12_layout,
     uint32_t  flags, /* bit 0 = ALLOW_RENDER_TARGET, bit 1 = ALLOW_DEPTH_STENCIL */
     uint32_t* out_swizzle);
+
+/* Returns 0x100 | swizzle_mode matching Xbox D3D12_TEXTURE_LAYOUT. */
+X64PORT_ASSETS_API int32_t x64port_tex_suggest_swizzle(
+    uint32_t  dimension,
+    uint32_t  d3d12_layout,
+    uint32_t  flags,
+    uint32_t* out_swizzle_layout);
 
 X64PORT_ASSETS_API int32_t x64port_tex_compute_layout(
     const PortTexDesc* desc,
@@ -237,6 +259,29 @@ X64PORT_ASSETS_API int32_t x64port_tex_detile_cpu(
     size_t             linear_len,
     size_t             row_pitch,
     size_t             depth_pitch);
+
+X64PORT_ASSETS_API int32_t x64port_tex_tile_cpu(
+    const PortTexDesc* desc,
+    uint32_t           pipe_config,
+    uint32_t           mip,
+    uint32_t           slice,
+    const uint8_t*     linear_ptr,
+    size_t             linear_len,
+    size_t             row_pitch,
+    size_t             depth_pitch,
+    uint8_t*           tiled_ptr,
+    size_t             tiled_len);
+
+X64PORT_ASSETS_API int32_t x64port_tex_mip_layout(
+    const PortTexDesc* desc,
+    uint32_t           pipe_config,
+    uint32_t           mip,
+    uint64_t*          out_offset,
+    uint64_t*          out_size,
+    uint64_t*          out_slice_size,
+    uint32_t*          out_pitch_bytes,
+    uint32_t*          out_width_elems,
+    uint32_t*          out_height_elems);
 
 /* Extract GPU compute-shader detile parameters + x/y/z AddrLib XOR tables. */
 X64PORT_ASSETS_API int32_t x64port_tex_get_detile_params(

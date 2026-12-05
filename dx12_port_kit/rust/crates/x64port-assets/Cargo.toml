@@ -14,6 +14,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 blake3.workspace = true
 victory-formats.workspace = true
 victory-shader.workspace = true
+zlib-rs.workspace = true
 
 [lints]
 workspace = true

@@ -48,6 +48,17 @@ PortRuntimeConfig g_cfg{};
 alignas(64) uint8_t g_port_tls_template[kTlsAllocBytes]{};
 bool g_port_tls_template_ready = false;
 
+void NTAPI x64port_pe_tls_callback(PVOID /*hModule*/, DWORD reason, PVOID /*reserved*/) noexcept {
+    if (reason == DLL_THREAD_ATTACH && g_port_tls_template_ready && kPortTlsSize > 0u) {
+        uint8_t** tls_ptrs = nullptr;
+        asm("movq %%gs:0x58, %0" : "=r"(tls_ptrs));
+        if (tls_ptrs && tls_ptrs[_tls_index]) {
+            std::memcpy(tls_ptrs[_tls_index], g_port_tls_template, kPortTlsSize);
+        }
+        x64port::install_thread_fp_env();
+    }
+}
+
 using VictoryBridgeInitFn    = int32_t (*)(size_t, const char*, const char*, const char*, uint32_t);
 using VictoryBridgeResolveFn = const void* (*)(const char*, const char*);
 
@@ -126,7 +137,7 @@ HMODULE WINAPI port_hook_GetModuleHandleA(LPCSTR lpModuleName) noexcept {
     }
     if (g_cfg.mode == PortBackendMode::Stage0VictoryBridge) {
         if (const void* fn = x64port::stage0_bridge_resolve("kernelbase.dll", "GetModuleHandleA")) {
-            return reinterpret_cast<decltype(&GetModuleHandleA)>(fn)(lpModuleName);
+            return reinterpret_cast<decltype(&GetModuleHandleA)>(const_cast<void*>(fn))(lpModuleName);
         }
     }
     return GetModuleHandleA(lpModuleName);
@@ -138,7 +149,7 @@ HMODULE WINAPI port_hook_GetModuleHandleW(LPCWSTR lpModuleName) noexcept {
     }
     if (g_cfg.mode == PortBackendMode::Stage0VictoryBridge) {
         if (const void* fn = x64port::stage0_bridge_resolve("kernelbase.dll", "GetModuleHandleW")) {
-            return reinterpret_cast<decltype(&GetModuleHandleW)>(fn)(lpModuleName);
+            return reinterpret_cast<decltype(&GetModuleHandleW)>(const_cast<void*>(fn))(lpModuleName);
         }
     }
     return GetModuleHandleW(lpModuleName);
@@ -155,7 +166,7 @@ FARPROC WINAPI port_hook_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) noex
     }
     if (g_cfg.mode == PortBackendMode::Stage0VictoryBridge) {
         if (const void* fn = x64port::stage0_bridge_resolve("kernelbase.dll", "GetProcAddress")) {
-            return reinterpret_cast<decltype(&GetProcAddress)>(fn)(hModule, lpProcName);
+            return reinterpret_cast<decltype(&GetProcAddress)>(const_cast<void*>(fn))(hModule, lpProcName);
         }
     }
     return GetProcAddress(hModule, lpProcName);
@@ -193,7 +204,21 @@ DWORD to_win32_protect(uint32_t mode) noexcept {
 
 } // namespace
 
+#ifdef _WIN32
+extern "C" {
+#pragma comment(linker, "/INCLUDE:_tls_used")
+#pragma comment(linker, "/INCLUDE:p_x64port_pe_tls_callback")
+#pragma comment(linker, "/EXPORT:__XMemAllocationHooks__,DATA")
+__attribute__((section(".CRT$XLB"), used))
+extern const PIMAGE_TLS_CALLBACK p_x64port_pe_tls_callback = &x64port_pe_tls_callback;
+}
+#endif // _WIN32
+
 namespace x64port {
+
+volatile const char* g_boot_stage     = "startup";
+volatile uint32_t    g_crt_index      = 0;
+volatile uint32_t    g_crt_target_rva = 0;
 
 void install_thread_fp_env() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -306,6 +331,9 @@ const void* resolve_win32_hook(const char* dll, const char* name) noexcept {
 }
 
 bool image_init(const PortRuntimeConfig& cfg) noexcept {
+    g_boot_stage     = "image_init";
+    g_crt_index      = 0;
+    g_crt_target_rva = 0;
     g_cfg = cfg;
 #ifndef _WIN32
     std::fprintf(stderr, "[x64port_image] image_init is Win64-only.\n");
@@ -347,6 +375,9 @@ bool image_init(const PortRuntimeConfig& cfg) noexcept {
         return false;
     }
 
+    if (kPortTextSize > 0u) {
+        std::memset(base + kPortTextStartRva, 0xCC, kPortTextSize);
+    }
     const size_t seg_off = sizeof(PortImageDataHeader);
     for (uint32_t i = 0; i < hdr.num_segments; ++i) {
         PortImageSegmentDesc seg{};
@@ -356,10 +387,6 @@ bool image_init(const PortRuntimeConfig& cfg) noexcept {
             return false;
         }
         std::memcpy(base + seg.dst_rva, blob.data() + seg.file_offset, seg.data_len);
-    }
-
-    if (kPortTextSize > 0u) {
-        std::memset(base + kPortTextStartRva, 0xCC, kPortTextSize);
     }
     size_t jmp_failures = 0;
     for (uint32_t i = 0; i < g_port_trampoline_count; ++i) {
@@ -469,13 +496,25 @@ bool image_init(const PortRuntimeConfig& cfg) noexcept {
 
 bool run_crt_initializers() noexcept {
     uint8_t* const base = __x64m_rva_00000000;
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t img_end = base_addr + static_cast<uintptr_t>(kPortImageSize);
+    auto fn_to_rva = [base_addr, img_end](const void* fn) noexcept -> uint32_t {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(fn);
+        if (p >= base_addr && p < img_end) {
+            return static_cast<uint32_t>(p - base_addr);
+        }
+        return 0;
+    };
 
     if (kPortCrtXiaRva != 0u && kPortCrtXizRva > kPortCrtXiaRva) {
         using CInitFn = int (*)(void);
         const auto* xi_a = reinterpret_cast<const CInitFn*>(base + kPortCrtXiaRva);
         const auto* xi_z = reinterpret_cast<const CInitFn*>(base + kPortCrtXizRva);
+        g_boot_stage = "CRT$XIA";
         for (const CInitFn* p = xi_a; p < xi_z; ++p) {
             if (*p) {
+                g_crt_index      = static_cast<uint32_t>(p - xi_a);
+                g_crt_target_rva = fn_to_rva(reinterpret_cast<const void*>(*p));
                 const int rc = (*p)();
                 if (rc != 0) {
                     std::fprintf(stderr, "[x64port_crt] C initializer at 0x%llx failed with %d\n",
@@ -491,13 +530,19 @@ bool run_crt_initializers() noexcept {
         using CxxInitFn = void (*)(void);
         const auto* xc_a = reinterpret_cast<const CxxInitFn*>(base + kPortCrtXcaRva);
         const auto* xc_z = reinterpret_cast<const CxxInitFn*>(base + kPortCrtXczRva);
+        g_boot_stage = "CRT$XCA";
         for (const CxxInitFn* p = xc_a; p < xc_z; ++p) {
             if (*p) {
+                g_crt_index      = static_cast<uint32_t>(p - xc_a);
+                g_crt_target_rva = fn_to_rva(reinterpret_cast<const void*>(*p));
                 (*p)();
                 ++ran;
             }
         }
     }
+    g_boot_stage     = "CRT_done";
+    g_crt_index      = static_cast<uint32_t>(ran);
+    g_crt_target_rva = 0;
     std::fprintf(stdout, "[x64port_crt] Executed %zu C++ static initializers.\n", ran);
     return true;
 }

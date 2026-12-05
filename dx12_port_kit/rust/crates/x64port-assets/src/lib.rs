@@ -277,8 +277,60 @@ pub fn compute_cache_key(dxbc: &[u8]) -> [u8; 32] {
 
 /// Safe Rust wrapper for Blackwell RTX 5070 Ti configuration.
 pub fn init_blackwell() {
+    for (k, v) in [
+        ("VICTORY_WAVE_FOLDED", "1"),
+        ("VICTORY_PAIRED_LANES", "1"),
+        ("VICTORY_NAN_SCRUB", "1"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            // SAFETY: Invoked during single-threaded subsystem setup before shader translation.
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
     emit::set_host_max_wave(32);
     emit::set_host_rdna(false);
+}
+
+#[cfg(windows)]
+pub fn validate_dxil_in_place(dxil: &mut [u8]) -> Result<(), String> {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use victory_shader::emit::validator::Validator;
+
+    static VALIDATOR: OnceLock<Result<Mutex<Validator>, String>> = OnceLock::new();
+    let res = VALIDATOR.get_or_init(|| {
+        let mut candidates: Vec<Option<PathBuf>> = Vec::new();
+        if let Some(p) = std::env::var_os("VICTORY_DXIL") {
+            candidates.push(Some(p.into()));
+        }
+        let local_dxil = Path::new(r".\D3D12\dxil.dll");
+        if local_dxil.is_file() {
+            candidates.push(Some(local_dxil.to_path_buf()));
+        }
+        if let Some(sdk_dxil) = Validator::default_path() {
+            candidates.push(Some(sdk_dxil));
+        }
+        candidates.push(None);
+
+        let mut last_err = String::from("dxil.dll not found");
+        for cand in candidates {
+            match Validator::load(cand.as_deref()) {
+                Ok(v) => return Ok(Mutex::new(v)),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    });
+    let mutex = res.as_ref().map_err(Clone::clone)?;
+    let mut guard = mutex
+        .lock()
+        .map_err(|_| String::from("dxil validator mutex poisoned"))?;
+    guard.validate(dxil)
+}
+
+#[cfg(not(windows))]
+pub fn validate_dxil_in_place(_dxil: &mut [u8]) -> Result<(), String> {
+    Err("dxil.dll validation requires Windows".into())
 }
 
 #[unsafe(no_mangle)]
@@ -443,6 +495,28 @@ pub unsafe extern "C" fn x64port_free_bytes(ptr: *mut u8, len: usize) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn x64port_validate_dxil(
+    dxil_ptr: *mut u8,
+    dxil_len: usize,
+    err_buf: *mut std::ffi::c_char,
+    err_buf_len: usize,
+) -> i32 {
+    if dxil_ptr.is_null() || dxil_len == 0 {
+        write_err(err_buf, err_buf_len, "invalid null pointer or empty DXIL");
+        return X64PORT_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees `dxil_ptr` is mutable and valid for `dxil_len` bytes.
+    let dxil = unsafe { slice::from_raw_parts_mut(dxil_ptr, dxil_len) };
+    match validate_dxil_in_place(dxil) {
+        Ok(()) => X64PORT_OK,
+        Err(msg) => {
+            write_err(err_buf, err_buf_len, &msg);
+            X64PORT_ERR_MALFORMED
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn x64port_bcpack_decode(
     bc_format: u8,
     src_ptr: *const u8,
@@ -466,6 +540,48 @@ pub unsafe extern "C" fn x64port_bcpack_decode(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn x64port_zlib_decompress(
+    src_ptr: *const u8,
+    src_len: usize,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    out_written: *mut usize,
+) -> i32 {
+    if src_ptr.is_null() || dst_ptr.is_null() || src_len == 0 {
+        return X64PORT_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees valid input/output slices.
+    let src = unsafe { slice::from_raw_parts(src_ptr, src_len) };
+    let dst = unsafe { slice::from_raw_parts_mut(dst_ptr, dst_len) };
+
+    let mut try_inflate = |zlib_hdr: bool| -> Result<(zlib_rs::Status, usize), zlib_rs::ReturnCode> {
+        let mut state = zlib_rs::Inflate::new(zlib_hdr, 15);
+        let st = state.decompress(src, dst, zlib_rs::InflateFlush::Finish)?;
+        Ok((st, state.total_out() as usize))
+    };
+
+    let has_zlib_hdr = src.len() >= 2
+        && (src[0] & 0x0F) == 8
+        && ((u16::from(src[0]) << 8 | u16::from(src[1])) % 31) == 0;
+
+    let res = match try_inflate(has_zlib_hdr) {
+        Ok(ok) => Ok(ok),
+        Err(_) => try_inflate(!has_zlib_hdr),
+    };
+
+    match res {
+        Ok((zlib_rs::Status::StreamEnd, written)) => {
+            if !out_written.is_null() {
+                unsafe { *out_written = written };
+            }
+            X64PORT_OK
+        }
+        Ok((zlib_rs::Status::BufError, _)) => X64PORT_ERR_BUFFER_TOO_SMALL,
+        _ => X64PORT_ERR_CODEC,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn x64port_tex_layout_swizzle(
     dimension: u32,
     d3d12_layout: u32,
@@ -483,6 +599,27 @@ pub unsafe extern "C" fn x64port_tex_layout_swizzle(
     };
     // SAFETY: Non-null checked above.
     unsafe { *out_swizzle = sw.0 };
+    X64PORT_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn x64port_tex_suggest_swizzle(
+    dimension: u32,
+    d3d12_layout: u32,
+    flags: u32,
+    out_swizzle_layout: *mut u32,
+) -> i32 {
+    if out_swizzle_layout.is_null() {
+        return X64PORT_ERR_INVALID_ARG;
+    }
+    let Some(dim) = map_dim(dimension) else {
+        return X64PORT_ERR_INVALID_ARG;
+    };
+    let Some(sw) = texture::layout_swizzle(dim, d3d12_layout, flags) else {
+        return X64PORT_ERR_UNSUPPORTED;
+    };
+    // SAFETY: Non-null checked above.
+    unsafe { *out_swizzle_layout = 0x100u32 | sw.0 };
     X64PORT_OK
 }
 
@@ -585,6 +722,82 @@ pub unsafe extern "C" fn x64port_tex_detile_cpu(
         Err(texture::Error::Unsupported) => X64PORT_ERR_UNSUPPORTED,
         Err(texture::Error::Invalid) => X64PORT_ERR_INVALID_ARG,
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn x64port_tex_tile_cpu(
+    desc: *const PortTexDesc,
+    pipe_config: u32,
+    mip: u32,
+    slice_idx: u32,
+    linear_ptr: *const u8,
+    linear_len: usize,
+    row_pitch: usize,
+    depth_pitch: usize,
+    tiled_ptr: *mut u8,
+    tiled_len: usize,
+) -> i32 {
+    if desc.is_null() || linear_ptr.is_null() || tiled_ptr.is_null() {
+        return X64PORT_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees valid pointers & lengths.
+    let d = unsafe { &*desc };
+    let (layout, _) = match build_layout(d, pipe_config) {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    let linear = unsafe { slice::from_raw_parts(linear_ptr, linear_len) };
+    let tiled = unsafe { slice::from_raw_parts_mut(tiled_ptr, tiled_len) };
+    match layout.tile(tiled, mip, slice_idx, linear, row_pitch, depth_pitch) {
+        Ok(()) => X64PORT_OK,
+        Err(texture::Error::TooSmall) => X64PORT_ERR_BUFFER_TOO_SMALL,
+        Err(texture::Error::Unsupported) => X64PORT_ERR_UNSUPPORTED,
+        Err(texture::Error::Invalid) => X64PORT_ERR_INVALID_ARG,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn x64port_tex_mip_layout(
+    desc: *const PortTexDesc,
+    pipe_config: u32,
+    mip: u32,
+    out_offset: *mut u64,
+    out_size: *mut u64,
+    out_slice_size: *mut u64,
+    out_pitch_bytes: *mut u32,
+    out_width_elems: *mut u32,
+    out_height_elems: *mut u32,
+) -> i32 {
+    if desc.is_null() {
+        return X64PORT_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees valid descriptor pointer.
+    let d = unsafe { &*desc };
+    let (layout, fmt) = match build_layout(d, pipe_config) {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    let Some(m) = layout.mips.get(mip as usize) else {
+        return X64PORT_ERR_INVALID_ARG;
+    };
+    let bpe = u64::from(fmt.bytes);
+    let pitch_bytes = m.pitch.saturating_mul(fmt.bytes);
+    let slice_bytes = u64::from(m.pitch) * u64::from(m.rows) * bpe;
+    let total_bytes = slice_bytes * u64::from(if layout.desc.dimension == Dimension::Tex3d { m.depth_pitch } else { 1 });
+    let off = match m.tail {
+        None => m.offset,
+        Some(t) => if layout.thick { 0 } else { u64::from(t.offset) },
+    };
+    // SAFETY: All non-null output pointers checked individually.
+    unsafe {
+        if !out_offset.is_null() { *out_offset = off; }
+        if !out_size.is_null() { *out_size = total_bytes; }
+        if !out_slice_size.is_null() { *out_slice_size = slice_bytes; }
+        if !out_pitch_bytes.is_null() { *out_pitch_bytes = pitch_bytes; }
+        if !out_width_elems.is_null() { *out_width_elems = m.width; }
+        if !out_height_elems.is_null() { *out_height_elems = m.height; }
+    }
+    X64PORT_OK
 }
 
 #[unsafe(no_mangle)]

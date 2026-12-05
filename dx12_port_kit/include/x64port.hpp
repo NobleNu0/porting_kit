@@ -93,6 +93,10 @@ struct PortRuntimeConfig {
 
 namespace x64port {
 
+extern volatile const char* g_boot_stage;
+extern volatile uint32_t    g_crt_index;
+extern volatile uint32_t    g_crt_target_rva;
+
 // Set Win64 FTZ + DAZ + masked FP exceptions (`MXCSR |= 0x8900`) on current thread.
 void install_thread_fp_env() noexcept;
 

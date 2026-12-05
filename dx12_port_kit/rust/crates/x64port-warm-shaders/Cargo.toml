@@ -11,6 +11,7 @@ publish.workspace = true
 blake3.workspace = true
 x64port-assets = { path = "../x64port-assets" }
 victory-shader.workspace = true
+zlib-rs.workspace = true
 
 [lints]
 workspace = true

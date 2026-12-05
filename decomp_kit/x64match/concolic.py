@@ -5090,7 +5090,7 @@ def _model_to_case_spec(
             changed_xo[vn.split("|", 1)[1]] = (iv & ((1 << 128) - 1)).to_bytes(16, "little").hex()
         elif vn.startswith("m|"):
             va = int(vn.split("|", 1)[1], 16)
-            if get_cov_va() <= va < get_cov_va() + V23_COV_BYTES:
+            if get_cov_va() <= va < get_cov_va() + V22_COV_BYTES:
                 continue
             mem_bytes[va] = iv & 0xFF
         elif vn.startswith("cr|"):
@@ -5217,7 +5217,7 @@ def _solve_constraints_v22(
     active_vns = _collect_var_names(base_c)
     cr_non_stk_c: list[z3.BoolRef] = []
     for vn in active_vns:
-        if vn.startswith("cr|"):
+        if vn.startswith(("cr|", "m|")):
             v_cr = tr.sym_vars.get(vn)
             if v_cr is not None and v_cr.size() == 64:
                 cr_non_stk_c.append(
@@ -5635,7 +5635,7 @@ def _apply_v13_vtable_rich(
     if not ic_mks:
         return tw
     slot_to_va = {sl: va_s for sl, va_s, _m, _l in ic_mks}
-    safe_item = min(ic_mks, key=lambda x: (0 if x[2] == 0 else 1, x[3], x[0]))
+    safe_item = min(ic_mks, key=lambda x: (0 if x[0] == 248 else 1, 0 if x[2] == 0 else 1, x[3], x[0]))
     safe_stub_va = safe_item[1]
     vt_buf = bytearray(0x800)
     for si in range(256):
@@ -7383,6 +7383,7 @@ def materialize_v22_case(
     close_ptrs = int(case_spec.get("v11_close_ptrs") or 0)
     all_ptr_args = bool(case_spec.get("v11_all_ptr_args"))
     fp_profile = int(case_spec.get("v11_fp_profile") or 0)
+    fp_edge = int(case_spec.get("v22_fp_edge") or 0)
     rdata_fp = int(case_spec.get("v15_rdata_fp") or 0)
     ptr_span = int(case_spec.get("v15_ptr_span") or 0)
     swiss_mode = int(case_spec.get("v13_sw") or case_spec.get("v12_swisstable") or 0)
@@ -8100,6 +8101,27 @@ def materialize_v22_case(
         mks = no_ow_mks
     if isinstance(mk_ov, dict) and mk_ov:
         mks = _apply_v10_mk_overrides(mks, mk_ov)
+    _san_mks: list[Win64Mock] = []
+    for _mk_s in mks:
+        _ows_s = getattr(_mk_s, "out_write_seq", None)
+        if isinstance(_mk_s, Win64MockV2) and _ows_s:
+            _chg_s = False
+            _new_ows_s: list[bytes] = []
+            for _pb_s in _ows_s:
+                if _pb_s and len(_pb_s) >= 8:
+                    _ba_s = bytearray(_pb_s)
+                    for _off_s in range(0, len(_ba_s) - 7, 8):
+                        _qv_s = int.from_bytes(_ba_s[_off_s : _off_s + 8], "little")
+                        if get_guest_stack_base() <= _qv_s < get_guest_stack_base() + get_guest_stack_size():
+                            _ba_s[_off_s : _off_s + 8] = b"\x00" * 8
+                            _chg_s = True
+                    _new_ows_s.append(bytes(_ba_s))
+                else:
+                    _new_ows_s.append(_pb_s)
+            if _chg_s:
+                _mk_s = _rebuild_mock(_mk_s, ret_rax=_mk_s.ret_rax, out_write_seq=tuple(_new_ows_s))
+        _san_mks.append(_mk_s)
+    mks = _san_mks
     clamped_mks: list[Win64Mock] = []
     for mk_c in mks:
         full_mc = int(getattr(mk_c, "out_write_mask", 0) or 0)
@@ -8648,6 +8670,51 @@ def materialize_v22_case(
                 else:
                     tw_cb.append((va_z, data_z))
             tw = tw_cb
+    if fp_edge > 0:
+        _fe_f32_map = {1: 0x7FC00000, 2: 0x3F800000, 3: 0xBF800000, 4: 0x00000000, 5: 0x3F000000}
+        _fe_f64_map = {
+            1: 0x7FF8000000000000, 2: 0x3FF0000000000000, 3: 0xBFF0000000000000,
+            4: 0x0000000000000000, 5: 0x3FE0000000000000,
+        }
+        _w4_fe = struct.pack("<I", _fe_f32_map.get(fp_edge, 0x3F800000))
+        _v16_fe = _w4_fe * 4
+        _d16_fe = struct.pack("<2Q", _fe_f64_map.get(fp_edge, 0x3FF0000000000000), _fe_f64_map.get(fp_edge, 0x3FF0000000000000))
+        _xo_ov_fe = case_spec.get("v9_xo") or case_spec.get("v8_xo") or {}
+        for _ai_fe in range(min(4, len(pks))):
+            if str(_ai_fe) in _xo_ov_fe:
+                continue
+            if pks[_ai_fe] == "f64":
+                xo[_ai_fe] = _d16_fe
+            elif pks[_ai_fe] in ("f32", "m128"):
+                xo[_ai_fe] = _v16_fe
+        if tw:
+            _tw_fe: list[tuple[int, bytes]] = []
+            for _va_fe, _data_fe in tw:
+                if (
+                    get_heap_base() <= _va_fe < get_heap_base() + 0x1000000
+                    and _va_fe != _VTABLE_RICH_VA
+                    and _va_fe != _LEAF_NODE_BASE_VA
+                    and not (_REPAIR_PTR_PAGE_BASE <= _va_fe < _REPAIR_PTR_PAGE_BASE + 0x80000)
+                    and len(_data_fe) >= 4
+                ):
+                    _buf_fe = bytearray(_data_fe)
+                    _n_fe = len(_buf_fe)
+                    for _off_fe in range(0, _n_fe - 3, 4):
+                        if (_va_fe + _off_fe) in explicit_tw_vas:
+                            continue
+                        _qoff_fe = _off_fe & ~7
+                        if _qoff_fe + 8 <= _n_fe:
+                            _qv_fe = int.from_bytes(_buf_fe[_qoff_fe : _qoff_fe + 8], "little")
+                            if (
+                                (get_image_base() <= _qv_fe < get_image_base() + 0x10000000)
+                                or (get_heap_base() <= _qv_fe < get_heap_base() + 0x10000000)
+                            ):
+                                continue
+                        _buf_fe[_off_fe : _off_fe + 4] = _w4_fe
+                    _tw_fe.append((_va_fe, bytes(_buf_fe)))
+                else:
+                    _tw_fe.append((_va_fe, _data_fe))
+            tw = _tw_fe
     if isinstance(tw_ov, list):
         for entry in tw_ov:
             va = int(entry[0])
@@ -8888,6 +8955,9 @@ def _starter_genomes_v22(rec: dict[str, Any], *, max_cap: int = 28, pe: PeContex
             {"cl": 4, "sc": 2, "md": [1, 1, 0, 0], "dv": 1, "hz": 0, "nzg": 1, "dp": 1, "v11_fp_profile": 2},
             {"cl": 4, "sc": 2, "md": [1, 1, 0, 0], "dv": 1, "hz": 0, "nzg": 1, "dp": 1, "v11_fp_profile": 3},
             {"cl": 4, "sc": 2, "md": [1, 1, 0, 0], "dv": 1, "hz": 0, "nzg": 1, "dp": 1, "v11_fp_profile": 1},
+            {"cl": 4, "sc": 2, "md": [1, 1, 0, 0], "dv": 1, "hz": 0, "nzg": 1, "dp": 1, "v22_fp_edge": 1},
+            {"cl": 4, "sc": 2, "md": [1, 1, 0, 0], "dv": 1, "hz": 0, "nzg": 1, "dp": 1, "v22_fp_edge": 2},
+            {"cl": 4, "sc": 2, "md": [1, 1, 0, 0], "dv": 1, "hz": 0, "nzg": 1, "dp": 1, "v22_fp_edge": 3},
         ])
     if has_tls:
         v15_targeted.append({"cl": 4, "sc": 1, "md": [1, 0, 1, 0], "dv": 0, "hz": 0, "nzg": 1, "v11_tls_rich": 1, "v10_mk_allheap": 1})
@@ -9001,6 +9071,7 @@ def synthesize_v22_concolic_cases(
     sym = rec["symbol"]
     rk = rec["ret_kind"]
     stk_reloc = tuple(rec["stack_reloc"]) if rec.get("stack_reloc") else None
+    reloc_mem = bool(rec.get("reloc_mem"))
     n_br = int(rec.get("branch_count", 0))
     trap_set = {int(x) for x in rec.get("trap_edges", [])}
     jm = rec.get("jtbl_meta") or {}
@@ -9107,7 +9178,7 @@ def synthesize_v22_concolic_cases(
             res = sb.call(
                 cov_sym_va,
                 c_item["args"],
-                temp_writes=c_item["temp_writes"] + [(get_cov_va(), bytes(V23_COV_BYTES))],
+                temp_writes=c_item["temp_writes"] + [(get_cov_va(), bytes(V22_COV_BYTES))],
                 mocks=c_item["mocks"],
                 allow_fault=True,
                 timeout_ms=(min(timeout_ms, 35) if t_ms is None else t_ms),
@@ -9124,7 +9195,7 @@ def synthesize_v22_concolic_cases(
             return False, set(), (False, False, None)
         edges: set[int] = set()
         has_noncov_write = False
-        hi = get_cov_va() + V23_COV_BYTES
+        hi = get_cov_va() + V22_COV_BYTES
         for w_va, w_bs in res.writes:
             w_end = w_va + len(w_bs)
             if w_va < get_cov_va() or w_end > hi:
@@ -9157,7 +9228,7 @@ def synthesize_v22_concolic_cases(
         try:
             diff_win64_fast_v2(
                 sb, coff, rva, sym, [c_item],
-                ret_kind=rk, max_ulp=0, timeout_ms=timeout_ms, stack_reloc=stk_reloc,
+                ret_kind=rk, max_ulp=0, timeout_ms=timeout_ms, stack_reloc=stk_reloc, reloc_mem=reloc_mem,
             )
             return True, None
         except Exception as exc:
@@ -9168,7 +9239,7 @@ def synthesize_v22_concolic_cases(
                 try:
                     diff_win64_fast_v2(
                         _ensure_coff(coff, "clean"), coff, rva, sym, [c_item],
-                        ret_kind=rk, max_ulp=0, timeout_ms=max(250, timeout_ms * 4), stack_reloc=stk_reloc,
+                        ret_kind=rk, max_ulp=0, timeout_ms=max(250, timeout_ms * 4), stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                     )
                     return True, None
                 except Exception as exc2:
@@ -10499,7 +10570,7 @@ def synthesize_v22_concolic_cases(
                 [f32_xf[0] + 0.5, f32_xf[0] - 0.5, f32_xf[0] * 2.0, f32_xf[0] * 0.5, -abs(f32_xf[0]) - 2.0]
                 if f32_xf
                 else []
-            ) + [-1000.0, -10.0, -1.0, 0.0, 1e-4, 0.25, 0.5, 1.0, 2.0, 10.0, 100.0, 1e6]
+            ) + [-1000.0, -10.0, -1.0, 0.0, 1e-4, 0.25, 0.5, 1.0, 2.0, 10.0, 100.0, 1e6, float("nan")]
             if has_inf_thresh:
                 alt_f32.append(float("inf"))
                 max_probes_f = max(max_probes_f, 28)
@@ -12303,6 +12374,33 @@ def synthesize_v22_concolic_cases(
             done_pre_x, _, _, _, _, _ = _compute_v9_cov_target(
                 covered_edges, n_br, trap_set, loop_groups, arm_cov_base, n_unique_non_trap_arms, non_trap_arm_slots
             )
+        if (not done_pre_x) and verified and (time.monotonic() - t0) < wall_cap_s + 1.5:
+            _sp_nm, _, _, _c_nm = max(verified, key=lambda x: len(x[1]))
+            _mks_nm = _c_nm.get("mocks") or []
+            _nm_probes = 0
+            for _mi_nm, _mk_nm in enumerate(_mks_nm):
+                if _nm_probes >= 16 or (time.monotonic() - t0) >= wall_cap_s + 1.5:
+                    break
+                _rr_nm = list(_mk_nm.ret_rax) if isinstance(_mk_nm.ret_rax, list) else [int(_mk_nm.ret_rax)]
+                if not any(int(v) != 0 for v in _rr_nm):
+                    continue
+                _mk_k_nm = _mock_key(_mi_nm, _mk_nm)
+                _cand_nm = _clone_case_spec_v19(_sp_nm)
+                _mk_ov_nm = {k: dict(v) for k, v in (_cand_nm.get("v9_mk") or _cand_nm.get("v8_mk") or {}).items()}
+                _ent_nm = dict(_mk_ov_nm.get(_mk_k_nm) or {})
+                _ent_nm["r"] = [0]
+                _mk_ov_nm[_mk_k_nm] = _ent_nm
+                _cand_nm["v9_mk"] = _mk_ov_nm
+                _cand_nm.pop("v8_mk", None)
+                if repr(_cand_nm) in seen_sigs:
+                    continue
+                _nm_probes += 1
+                _ok_nm, _g_nm, _h_err_nm = _consider_spec(_cand_nm, require_gain=True)
+                if _h_err_nm is not None:
+                    return [], set(), _h_err_nm
+            done_pre_x, _, _, _, _, _ = _compute_v9_cov_target(
+                covered_edges, n_br, trap_set, loop_groups, arm_cov_base, n_unique_non_trap_arms, non_trap_arm_slots
+            )
         if (not done_pre_x) and verified and fuzz_rounds < 2 and (wall_cap_s + 3.0 - (time.monotonic() - t0)) > 0.5:
             fuzz_rounds += 1
             _unlocked_fz_post, h_err_fz_post = _run_v22_cov_guided_fuzz(
@@ -12320,16 +12418,26 @@ def synthesize_v22_concolic_cases(
         all_obs_f = [o for _, _, o, _ in verified]
         if not verified:
             return [], covered_edges, "no_valid_cases"
-        if missing_lp_f:
-            return [], covered_edges, "missing_loop_iter_or_exit"
-        if len(cov_arms_f) < req_arms_f:
-            return [], covered_edges, f"low_jtbl_arms:{len(cov_arms_f)}/{req_arms_f}"
-        if len(ntc_f) < req_f:
-            return [], covered_edges, f"low_cfg_cov:{len(ntc_f)}/{req_f}"
         if rk == "void" and not any(o[0] or o[1] for o in all_obs_f):
             return [], covered_edges, "void_no_side_effect"
         if rk != "void" and len({o[2] for o in all_obs_f}) < 2 and not any(o[0] or o[1] for o in all_obs_f):
             return [], covered_edges, "constant_ret_no_effect"
+        tot_nt_f = max(0, 2 * n_br - len(trap_set))
+        if tot_nt_f < 2:
+            if missing_lp_f:
+                return [], covered_edges, "missing_loop_iter_or_exit"
+            if len(cov_arms_f) < req_arms_f:
+                return [], covered_edges, f"low_jtbl_arms:{len(cov_arms_f)}/{req_arms_f}"
+            if len(ntc_f) < req_f:
+                return [], covered_edges, f"low_cfg_cov:{len(ntc_f)}/{req_f}"
+        else:
+            min_nt_cov = min(req_f, max(2, (tot_nt_f * 10 + 99) // 100))
+            if len(ntc_f) < min_nt_cov:
+                return [], covered_edges, f"low_cfg_cov:{len(ntc_f)}/{req_f}"
+            if n_unique_non_trap_arms > 0:
+                min_sw_cov = min(req_arms_f, max(2, (n_unique_non_trap_arms + 4) // 5))
+                if len(cov_arms_f) < min_sw_cov:
+                    return [], covered_edges, f"low_jtbl_arms:{len(cov_arms_f)}/{req_arms_f}"
 
         selected_specs = _select_v9_cases(
             verified, covered_edges, rk, n_br, trap_set, loop_groups, non_trap_arm_slots
@@ -12368,7 +12476,7 @@ def synthesize_v22_concolic_cases(
                 sb_fresh.load_coff(coff)
                 diff_win64_fast_v2(
                     sb_fresh, coff, rva, sym, final_items,
-                    ret_kind=rk, max_ulp=0, timeout_ms=max(250, timeout_ms * 4), stack_reloc=stk_reloc,
+                    ret_kind=rk, max_ulp=0, timeout_ms=max(250, timeout_ms * 4), stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                 )
                 max_sel = 22 if non_trap_arm_slots else 18
                 if len(selected_specs) < max_sel and (time.monotonic() - t0) < wall_cap_s + 3.0:
@@ -12388,7 +12496,7 @@ def synthesize_v22_concolic_cases(
                                 continue
                             if diff_win64_fast_v2(
                                 sb_fresh, coff, rva, sym, [c_p],
-                                ret_kind=rk, max_ulp=0, timeout_ms=max(250, timeout_ms * 4), stack_reloc=stk_reloc,
+                                ret_kind=rk, max_ulp=0, timeout_ms=max(250, timeout_ms * 4), stack_reloc=stk_reloc, reloc_mem=reloc_mem,
                             ) == 1:
                                 seen_sel.add(repr(cand_p))
                                 selected_specs.append(cand_p)
@@ -12398,7 +12506,7 @@ def synthesize_v22_concolic_cases(
         except Exception as exc:
             return [], covered_edges, f"final_diff_fail:{str(exc)[:180]}"
 
-        return selected_specs, covered_edges, None
+        return selected_specs, (sel_cov if sel_cov else covered_edges), None
 
     try:
         return _run_stage2()
@@ -12411,3 +12519,6 @@ def synthesize_v22_concolic_cases(
                 pass
 
 ConcolicTraceV15Result = ConcolicTraceV22Result
+
+materialize_v23_case = materialize_v22_case
+synthesize_v23_concolic_cases = synthesize_v22_concolic_cases

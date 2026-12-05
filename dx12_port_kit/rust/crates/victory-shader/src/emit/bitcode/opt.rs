@@ -5524,6 +5524,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             (shader, inst_count, loop_insts, elapsed)
         }
@@ -5625,6 +5626,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             (shader, inst_count, loop_insts, elapsed)
         }
@@ -5745,6 +5747,7 @@ mod tests {
                 root_srvs: lowered.root_srvs,
                 root_uavs: lowered.root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             (shader, elapsed)
         }
@@ -6139,6 +6142,7 @@ mod tests {
                     root_srvs: lowered.root_srvs,
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
+                    code_table: Vec::new(),
                 };
                 validate_dxil(&shader.dxil);
                 shader
@@ -6320,6 +6324,7 @@ mod tests {
                     root_srvs: lowered.root_srvs,
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
+                    code_table: Vec::new(),
                 };
                 validate_dxil(&shader.dxil);
                 shader
@@ -6609,6 +6614,7 @@ mod tests {
                     root_srvs: Vec::new(),
                     root_uavs: Vec::new(),
                     root_indexed_views: Vec::new(),
+                    code_table: Vec::new(),
                 };
                 (shader, barriers_left)
             };
@@ -6813,6 +6819,7 @@ mod tests {
                     root_srvs: lowered.root_srvs,
                     root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
+                    code_table: Vec::new(),
                 };
                 let (_, gpu_us) =
                     dispatch_timed(&host, &wf_shader, &[0; 4], 32, 2, [4096, 1, 1], 5, 25).unwrap();

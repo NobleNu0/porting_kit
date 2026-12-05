@@ -63,19 +63,30 @@ if(WIN32)
         "${X64PORT_GENERATED_DIR}/port_oos_stubs.s"
     )
 
+    set(X64PORT_DECOMP_TARGET "")
     if(X64PORT_LINK_DECOMP)
         file(GLOB_RECURSE X64PORT_DECOMP_SOURCES CONFIGURE_DEPENDS
             "${X64PORT_DECOMP_DIR}/src/win64/*.cpp"
         )
         list(LENGTH X64PORT_DECOMP_SOURCES _decomp_count)
         message(STATUS "x64port_native: linking ${_decomp_count} Win64 decomp translation units from ${X64PORT_DECOMP_DIR}")
-    else()
-        set(X64PORT_DECOMP_SOURCES "")
+
+        # Separate OBJECT library avoids 4 GiB COFF static .lib limit and lets lifted
+        # pure-noexcept C++20 TUs compile with -fno-exceptions -fno-rtti while host code keeps STL.
+        add_library(x64port_decomp_objs OBJECT ${X64PORT_DECOMP_SOURCES})
+        target_include_directories(x64port_decomp_objs PRIVATE "${X64PORT_DECOMP_DIR}/include")
+        target_compile_options(x64port_decomp_objs PRIVATE
+            -march=x86-64-v3 -maes -mpclmul -mxsave
+            -O2 -ffp-contract=off -fno-fast-math
+            -fno-exceptions -fno-rtti
+            -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable
+        )
+        set(X64PORT_DECOMP_TARGET "$<TARGET_OBJECTS:x64port_decomp_objs>")
     endif()
 
     add_executable(x64port_native
         ${X64PORT_HOST_SOURCES}
-        ${X64PORT_DECOMP_SOURCES}
+        ${X64PORT_DECOMP_TARGET}
     )
 
     target_include_directories(x64port_native PRIVATE
@@ -84,9 +95,9 @@ if(WIN32)
         "${X64PORT_DECOMP_DIR}/include"
     )
 
-    # -march=x86-64-v3 (AVX2+FMA3+BMI2+F16C)
+    # -march=x86-64-v3 + AES/PCLMUL/XSAVE (portable across Intel & AMD CPUs)
     target_compile_options(x64port_native PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:-march=x86-64-v3 -O2 -ffp-contract=off -fno-fast-math -Wno-unused-parameter>
+        $<$<COMPILE_LANGUAGE:CXX>:-march=x86-64-v3 -maes -mpclmul -mxsave -O2 -ffp-contract=off -fno-fast-math -Wno-unused-parameter>
     )
 
     target_link_libraries(x64port_native PRIVATE

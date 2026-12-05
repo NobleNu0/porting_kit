@@ -46,6 +46,7 @@ if (-not $SkipRust) {
     Write-Host "`n[1/4] Building Rust x64port-assets + x64port-warm-shaders (release)..." -ForegroundColor Yellow
     Push-Location "$PortRoot\rust"
     cargo build --release --workspace
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     Pop-Location
 }
 
@@ -57,6 +58,7 @@ if ($VictoryHydraDir -ne "" -and (Test-Path $VictoryHydraDir)) {
     Copy-Item -Force -Recurse "$PortRoot\victory_bridge_crate\*" $BridgeDst
     Push-Location $VictoryHydraDir
     cargo build --release -p victory-bridge
+    if ($LASTEXITCODE -ne 0) { throw "cargo build victory-bridge failed with exit code $LASTEXITCODE" }
     $BuiltDll = Join-Path $VictoryHydraDir "target\release\victory_bridge.dll"
     if (Test-Path $BuiltDll) {
         New-Item -ItemType Directory -Force -Path "$PortRoot\build" | Out-Null
@@ -85,6 +87,7 @@ if (-not $SkipCodegen) {
         $GenArgs += @("--config", (Resolve-Path $ConfigPath).Path)
     }
     & python @GenArgs
+    if ($LASTEXITCODE -ne 0) { throw "gen_link_artifacts.py failed with exit code $LASTEXITCODE" }
 }
 
 # 5. Configure & build x64port_native.exe + x64port_host_tests with Clang + Ninja + lld-link
@@ -97,8 +100,27 @@ cmake -S "$PortRoot" -B "$PortRoot\build" -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
     -DX64PORT_LINK_DECOMP="$LinkDecompOpt" `
     -DX64PORT_DECOMP_DIR="$((Resolve-Path $DecompDir).Path)"
+if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
+
+if (-not $SkipDecompLink) {
+    cmake --build "$PortRoot\build" --target x64port_decomp_objs
+    if ($LASTEXITCODE -ne 0) { throw "cmake --build x64port_decomp_objs failed with exit code $LASTEXITCODE" }
+
+    $VcallArgs = @(
+        "$PortRoot\tools\gen_vcall_aliases.py",
+        "--obj-dir", "$PortRoot\build\CMakeFiles\x64port_decomp_objs.dir",
+        "--rsp", "$PortRoot\generated\port_func_aliases.rsp",
+        "--refresh-base"
+    )
+    if ($ConfigPath -ne "" -and (Test-Path $ConfigPath)) {
+        $VcallArgs += @("--config", (Resolve-Path $ConfigPath).Path)
+    }
+    & python @VcallArgs
+    if ($LASTEXITCODE -ne 0) { throw "gen_vcall_aliases.py failed with exit code $LASTEXITCODE" }
+}
 
 cmake --build "$PortRoot\build"
+if ($LASTEXITCODE -ne 0) { throw "cmake --build failed with exit code $LASTEXITCODE" }
 
 if (Test-Path "$PortRoot\generated\port_image_data.bin") {
     Copy-Item -Force "$PortRoot\generated\port_image_data.bin" "$PortRoot\build\port_image_data.bin"

@@ -21,6 +21,8 @@
     "atexit": null,
     "security_check_cookie": null,
     "xgame_runtime_init": null,
-    "xgame_runtime_uninit": null
-  }
+    "xgame_runtime_uninit": null,
+    "guard_dispatch_icall_nop": null
+  },
+  "extra_text_fallback_rvas": []
 }
