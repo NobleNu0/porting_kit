@@ -18,6 +18,7 @@ Self-contained, binary-agnostic Win64 x86-64 function indexing, CFG lifting, con
 - **LLVM / Clang toolchain**:
   - `clang++` supporting `--target=x86_64-pc-windows-msvc -march=znver2 -std=c++20`
   - `lld-link` (for building synthetic PEs or linked COFF tests)
+  - `llvm-dwarfdump` (the `smt_bin_equiv` engine reads DWARF line tables from the compiled COFF)
   - Host `clang++` or `g++` (C++20, x86-64 Linux or macOS) to build `win64_sandbox`
 
 ## Configuration (`target.json`)
