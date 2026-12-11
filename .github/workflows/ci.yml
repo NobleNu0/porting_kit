@@ -21,8 +21,8 @@ jobs:
       matrix:
         python: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install toolchain
@@ -35,7 +35,14 @@ jobs:
           if grep "undefined name" pyflakes.txt; then exit 1; fi
       - name: Synthetic ELF end to end (index, lift, differential verification, audit)
         working-directory: sysv_decomp_kit
-        run: python -m pytest -q tests
+        run: |
+          set -o pipefail
+          python -m pytest -q tests 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Publish failure output
+        if: failure()
+        run: |
+          msg=$(tail -n 60 "$RUNNER_TEMP/test.log" | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=sysv_decomp_kit tests::$msg"
 
   pe-kit:
     name: decomp_kit (Python ${{ matrix.python }})
@@ -45,8 +52,8 @@ jobs:
       matrix:
         python: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install toolchain
@@ -56,7 +63,15 @@ jobs:
       - name: No undefined globals (star imports hide them from linters)
         run: python -u decomp_kit/tests/test_no_undefined_globals.py
       - name: Synthetic PE end to end (index, lift, diff_win64, SMT, mutation)
-        run: python -u decomp_kit/tests/test_end_to_end.py
+        run: |
+          set -o pipefail
+          clang++ --version | head -n 1 | tee "$RUNNER_TEMP/test.log"
+          python -u decomp_kit/tests/test_end_to_end.py 2>&1 | tee -a "$RUNNER_TEMP/test.log"
+      - name: Publish failure output
+        if: failure()
+        run: |
+          msg=$(tail -n 60 "$RUNNER_TEMP/test.log" | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=decomp_kit tests::$msg"
 
   rust:
     name: Rust crates (${{ matrix.os }})
@@ -66,7 +81,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Test
         working-directory: dx12_port_kit/rust
         run: cargo test --workspace --locked
@@ -75,8 +90,8 @@ jobs:
     name: dx12_port_kit host tests and generators
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install toolchain
