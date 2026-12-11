@@ -1616,13 +1616,13 @@ def materialize_v5_case(
     # Thread-local storage (gs:[0x58] -> TLS slot 0 block at 0x180002000)
     for td in tls_ptr_offs:
         if 0 <= td <= 0xF000 - 8 and td not in tls_ov:
-            tw.append((_get_tls_block0_base() + td, struct.pack("<Q", head_ptr)))
+            tw.append((get_tls_block0_base() + td, struct.pack("<Q", head_ptr)))
     for td, tw_w in tls_fields:
         if 0 <= td <= 0xF000 - tw_w and td not in tls_ov:
-            tw.append((_get_tls_block0_base() + td, _mask_val(scalar_cnt, tw_w).to_bytes(tw_w, "little")))
+            tw.append((get_tls_block0_base() + td, _mask_val(scalar_cnt, tw_w).to_bytes(tw_w, "little")))
     for td, (tw_w, tw_v) in sorted(tls_ov.items()):
         if 0 <= td <= 0xF000 - tw_w:
-            tw.append((_get_tls_block0_base() + td, _mask_val(_resolve_val(tw_v), tw_w).to_bytes(tw_w, "little")))
+            tw.append((get_tls_block0_base() + td, _mask_val(_resolve_val(tw_v), tw_w).to_bytes(tw_w, "little")))
 
     def_rseq = [int(x) for x in genome.get("md", [1, 0, 1, 0])]
     def_x = struct.pack("<4f", float(fp_ov) if fp_ov is not None else 1.25, -0.5, 0.75, 2.5)

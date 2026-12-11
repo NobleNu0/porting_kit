@@ -256,9 +256,6 @@ def _extra_polish_candidates(selected: list[dict[str, Any]]) -> list[dict[str, A
     return cands
 
 
-# --- from phase5_v12_concolic.py:_LEAF_NODE_BASE_VA ---
-
-
 # --- from phase5_v12_concolic.py:_pe_has_swisstable ---
 def _pe_has_swisstable(pe: PeContext | None, rec: dict[str, Any]) -> bool:
     if pe is None:

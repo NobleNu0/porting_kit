@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import dataclasses
 import gc
@@ -4910,7 +4911,7 @@ class _V23Translator(_V13Translator):
                         break
                     return False
                 if nm == "call":
-                    if nops and nops[0].type == X86_OP_IMM and pe_px.rip_target(nxt) in CHKSTK_RVAS:
+                    if nops and nops[0].type == X86_OP_IMM and pe_px.rip_target(nxt) in get_chkstk_rvas():
                         continue
                     if di < 6:
                         path_dead = True

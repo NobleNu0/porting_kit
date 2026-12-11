@@ -109,6 +109,8 @@ _VTABLE_RICH_VA: int = get_heap_base() + 0xC80000
 _VTABLE_RICH_OBJ_VA: int = get_heap_base() + 0xC90000
 
 V23_COV_BYTES: int = 16384
+# The V22 synthesizer clears and ignores the same coverage map the V23 builder instruments.
+V22_COV_BYTES: int = V23_COV_BYTES
 
 _REPAIR_PTR_PAGE_BASE: int = get_heap_base() + 0xD80000
 
@@ -8694,7 +8696,7 @@ def materialize_v22_case(
                 if (
                     get_heap_base() <= _va_fe < get_heap_base() + 0x1000000
                     and _va_fe != _VTABLE_RICH_VA
-                    and _va_fe != _LEAF_NODE_BASE_VA
+                    and _va_fe != get_leaf_node_base()
                     and not (_REPAIR_PTR_PAGE_BASE <= _va_fe < _REPAIR_PTR_PAGE_BASE + 0x80000)
                     and len(_data_fe) >= 4
                 ):

@@ -445,7 +445,7 @@ def inspect_callee_arity_v10(
     rva: int,
     cache: dict[Any, Any],
 ) -> tuple[dict[int, str], list[int], list[int]]:
-    """Combine `inspect_callee_arity_v5` (`0..3` + XMM) with `__chkstk`-fixed `_inspect_arity_v3_v10` (`s4..s15`)."""
+    """Combine `inspect_callee_arity_v5` (`0..3` + XMM) with the `__chkstk`-aware stack-slot inspector (`s4..s15`)."""
     v10_key = ("v10", rva)
     if v10_key in cache:
         return cache[v10_key]
@@ -455,7 +455,8 @@ def inspect_callee_arity_v10(
         res = (dict(sk5), list(ri5), list(rx5))
         cache[v10_key] = res
         return res
-    sk3, ri3, _rx3 = _inspect_arity_v3_v10(pe, rva, cache)
+    # Stack slots come from the `__chkstk`/`alloca`-aware base inspector (no phantom `s4..s15` reads).
+    sk3, ri3, _rx3 = inspect_callee_arity_v15_base(pe, rva, cache)
     slot_kinds = dict(sk5)
     ri_set = set(ri5)
     for ai in ri3:

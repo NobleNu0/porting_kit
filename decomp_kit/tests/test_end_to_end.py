@@ -317,7 +317,9 @@ class EndToEndWin64KitTest(unittest.TestCase):
                 "--manifest", str(smt_manifest),
             ], ws)
             smt_m = json.loads(smt_manifest.read_text(encoding="utf-8"))
-            self.assertGreaterEqual(smt_m["function_count"], 2, "Expected >=2 remaining functions proven by smt_bin_equiv")
+            # The SMT engine only sees what diff_win64 left unverified, so the split between the two
+            # engines depends on how many functions the diff engine took; the total is asserted below.
+            self.assertGreaterEqual(smt_m["function_count"], 1, "Expected >=1 remaining function proven by smt_bin_equiv")
             print(f"[E2E] smt_bin_equiv lifted {smt_m['function_count']} function(s) ({smt_m['total_bytes']} B)")
 
             # Verify + commit SMT manifest
