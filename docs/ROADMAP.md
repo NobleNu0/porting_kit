@@ -336,7 +336,7 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 | Ledger, indexer, sandbox | separate | separate |
 | De-obfuscation, fusion, standalone | none | yes |
 
-**Target shape.** A shared package with plug-ins:
+**Target shape.** A shared package, `liftcore`, with plug-ins:
 
 - `ir` and the C++ printer (from 2.4);
 - x86 semantics: instruction to IR, one flag model;
@@ -366,11 +366,8 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 
 ## Phase 5: project hygiene
 
-- **Licence (S, needs a decision).** Only `dx12_port_kit/rust/` has one (GPL-3.0-or-later). The Python
-  and C++ parts have none, so nobody else may legally reuse them. The runtime headers are compiled into
-  users' binaries, which argues for a permissive licence there (MIT or Apache-2.0); the alternative is
-  GPL-3.0-or-later throughout, matching the Rust crates.
-- **Credits (S).** A `NOTICE` file for code derived from other projects.
+- **Licence (done).** MIT, except `dx12_port_kit/rust/` (see Decisions).
+- **Credits (done).** `NOTICE` lists code kept under its own licence.
 - **Target-independence check (S).** A script, run in CI, that fails on address-shaped constants outside
   tests, absolute user paths, and a deny-list of names kept outside the repository.
 - **Formats (S).** `docs/FORMATS.md` gains the override manifest, the rewrite-group manifest, the trace
@@ -398,7 +395,6 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 3.6 staged build_corpus ----> phase 4
 ```
 
-The licence decision blocks nothing and can be made at any time.
 
 | Milestone | Contains | Done when |
 |---|---|---|
@@ -408,10 +404,14 @@ The licence decision blocks nothing and can be made at any time.
 | M4 | 2.4 to 2.6, 1.7, 3.4 | passes run on the IR; recorded inputs drive parity; exceptions work standalone |
 | M5 | 3.6, 3.7, phase 4 | the PE kit de-obfuscates and fuses through the shared core |
 
-## Open questions
+## Decisions
 
-1. Which licence for the Python and C++ parts?
-2. Should a hybrid build accept a rewritten body before its whole group has parity evidence, or only
-   whole groups?
-3. Minimum supported Python: the packages declare 3.10, CI tests 3.12 and 3.14.
-4. Name of the shared core package in phase 4.
+1. **Licence.** MIT for everything except `dx12_port_kit/rust/`, which stays GPL-3.0-or-later. The
+   runtime headers are compiled into every build a user makes, so a copyleft licence there would bind
+   their output; MIT is also compatible with GPLv2-only projects, which Apache-2.0 is not.
+2. **Rewrite groups in hybrid builds.** Only whole groups with parity evidence are admitted. A group may
+   hold a single function, which keeps the incremental path. `--allow-unproven-groups` admits the rest
+   for development and marks the build as unverified in its report.
+3. **Minimum Python.** 3.12, the oldest version CI runs. 3.10 reached end of life in October 2026.
+4. **Shared core name.** `liftcore`. `x64match` and `sysvmatch` stay as the front-end packages and
+   command names.

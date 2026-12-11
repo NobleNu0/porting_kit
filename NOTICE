@@ -1,0 +1,14 @@
+porting_kit
+Copyright (c) 2026 NobleNu0
+
+Licences: see LICENSE. The parts listed below carry their own notices.
+
+dx12_port_kit/rust/ (x64port-formats, x64port-assets)
+  GPL-3.0-or-later. A binary linked against x64port-assets is covered by
+  GPL-3.0-or-later.
+
+dx12_port_kit/rust/crates/x64port-formats/src/texture.rs
+  The surface layout algorithm and micro-tile tables follow AMD's address
+  library (addrlib, as shipped in Mesa under src/amd/addrlib).
+  Copyright (C) 2007-2026 Advanced Micro Devices, Inc. MIT licence; the
+  notice is kept in the file header.

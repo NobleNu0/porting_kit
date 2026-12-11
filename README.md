@@ -46,7 +46,11 @@ python3 -u tests/test_gen_link_artifacts.py
 [docs/ROADMAP.md](docs/ROADMAP.md) plans the stages after a verified lift: de-obfuscation that is proven per
 function, hand-written replacements with parity evidence, and the remaining fusion features.
 
-## Licensing Notice
+## Licence
 
-- `decomp_kit/`, `sysv_decomp_kit/` and the C++/Python host scaffolding in `dx12_port_kit/` contain original tooling and headers.
-- `dx12_port_kit/rust/` (`x64port-formats`, `x64port-assets`) is licensed under **`GPL-3.0-or-later`** (see [`dx12_port_kit/rust/LICENSE-GPL-3.0`](dx12_port_kit/rust/LICENSE-GPL-3.0)). If you distribute a binary linked against `x64port-assets`, GPL-3.0-or-later terms apply.
+- Everything except `dx12_port_kit/rust/` is under the **MIT** licence ([LICENSE](LICENSE)). That includes
+  both Python packages, the sandboxes and the runtime headers that are compiled into lifted code.
+- `dx12_port_kit/rust/` (`x64port-formats`, `x64port-assets`) is under **GPL-3.0-or-later**
+  ([dx12_port_kit/rust/LICENSE-GPL-3.0](dx12_port_kit/rust/LICENSE-GPL-3.0)). A binary linked against
+  `x64port-assets` is covered by GPL-3.0-or-later.
+- Third-party code kept under its own licence is listed in [NOTICE](NOTICE).

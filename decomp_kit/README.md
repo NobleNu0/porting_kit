@@ -13,7 +13,7 @@ Self-contained, binary-agnostic Win64 x86-64 function indexing, CFG lifting, con
 
 ## Prerequisites
 
-- **Python**: `>= 3.10`
+- **Python**: `>= 3.12`
 - **Python packages**: `capstone >= 5.0.0`, `z3-solver >= 4.12.0` (`pip install -r requirements.txt`)
 - **LLVM / Clang toolchain**:
   - `clang++` supporting `--target=x86_64-pc-windows-msvc -march=znver2 -std=c++20`
