@@ -1,0 +1,417 @@
+# Roadmap: from verified lift to rewritten, fused code
+
+The kits take a binary to a corpus of lifted C++ whose functions are checked against the original. What
+comes after that is three stages:
+
+1. **De-obfuscation**: make the lifted C++ readable without changing what it does.
+2. **Rewriting**: replace lifted bodies with hand-written C++, one subsystem at a time.
+3. **Fusion**: build all of it into one native program that runs with none of the original code mapped.
+
+This document plans the work that makes those stages first-class in the repository. It is written for
+any target; nothing here depends on a particular binary.
+
+## Where the repository stands
+
+| Stage | `decomp_kit` (Win64 PE) | `sysv_decomp_kit` (SysV ELF) |
+|---|---|---|
+| Index, lift, verify, mutation gate | yes | yes |
+| Completeness lift (`lifted_unverified`) | no | yes (`lift_complete`) |
+| CFG audit against the binary | no | yes (`audit_lifter`) |
+| De-obfuscation | no | yes, checked on a sample only |
+| Override bodies | no | yes, `--complete` builds only |
+| Rewritten (hand-written) bodies | no | no |
+| Corpus fusion, standalone image | link artifacts only (`dx12_port_kit`) | yes (`build_corpus`, `extract_guest_data`) |
+| Runs in CI | yes | yes |
+
+Done so far (phase 0):
+
+- The four lifter and build bugs that a standalone boot exposed are fixed, each with a regression test
+  that fails verification when the fix is switched off (see `sysv_decomp_kit/docs/FINDINGS.md`, section 4).
+- `audit_lifter` finds stale bodies from the binary alone.
+- Override shards and stack-arity reconciliation are in `build_corpus --complete`.
+- Six undefined names in `decomp_kit` are fixed, its end-to-end test passes, and a test now catches
+  that class of bug.
+- CI runs both kits, the Rust crates, the C++ host tests and the generator tests.
+
+## Rules for everything below
+
+1. **Evidence travels with the body.** Every function body in a build has a recorded reason to be
+   trusted (a tier in the ledger) or is flagged as untrusted. A pass that changes a body either carries
+   the evidence forward with a proof, or downgrades the tier.
+2. **A new check ships with a test that fails without it.** The tests build their own synthetic
+   binaries. No third-party binary enters the repository.
+3. **Hybrid and standalone builds both stay green.** A hybrid build still maps the original image and
+   patches verified functions into it; a standalone (`--complete`) build maps none of it. A change may
+   apply to one first, but must not break the other.
+4. **Nothing target-specific.** Addresses, names, counts and layouts come from `target.json` and the
+   index. Section 6 adds an automated check.
+
+Sizes below are relative: S is days, M is one to two weeks, L is several weeks.
+
+---
+
+## Phase 1: a rewriting layer
+
+**Goal.** A subsystem can be replaced by natural C++ behind the same entry points, with a recorded
+proof that it behaves like the code it replaces, and the build picks it up without hand-editing shards.
+
+**Today.** `shards/complete_overrides/` lets a body supersede another one, but only in `--complete`
+builds, only for bodies with the lifter's register signature, and with no evidence attached.
+
+### 1.1 Provenance in the ledger (S)
+
+Extend `verification_ledger` (both kits) with:
+
+| Column | Values |
+|---|---|
+| `body_kind` | `lifted`, `deobfuscated`, `rewritten` |
+| `evidence` | `diff_sysv`, `diff_sysv_linked`, `smt_bin_equiv`, `obj_identical`, `parity_recorded`, `none` |
+| `reference` | what the body was compared with: `original` or the SHA-256 of the body it replaced |
+| `group` | rewrite group name, empty for single functions |
+
+`body_kind` and `evidence` are independent. A lifted body can be unverified; a rewritten body can be
+proven against the original. `progress` reports the matrix.
+
+### 1.2 Override manifest (S)
+
+Replace the implicit directory convention with `shards/overrides/overrides.json`:
+
+```json
+{ "bodies": [ { "va": "0x...", "kind": "relift", "file": "relift_0001.cpp" },
+              { "va": "0x...", "kind": "rewrite", "group": "camera", "file": "camera.cpp" } ] }
+```
+
+- `build_corpus` reads it in both hybrid and `--complete` mode.
+- A hybrid build admits an override only when its ledger evidence is a verified tier. `--complete`
+  admits all of them and lists the unverified ones in the risk report.
+- `complete_overrides/` keeps working as shorthand for `kind: relift`.
+
+### 1.3 Rewrite groups (M)
+
+A rewrite replaces a set of functions at once. Some keep their address and ABI (the *boundary*); the
+rest become private helpers of the new code (*absorbed*).
+
+- Manifest per group: boundary VAs with typed prototypes, absorbed VAs, source files.
+- `check_rewrite_group` fails the build when an absorbed function is still reachable from outside the
+  group. It checks three things: direct calls in the index, function-address constants in lifted code
+  (the same scan `rewrite_code_ptrs` uses), and data relocations such as vtables and callback tables.
+- Absorbed functions leave the dispatch table. A call to one from stale code resolves to
+  `svm_missing_guest_fn` and names the VA.
+
+### 1.4 ABI adapters (M)
+
+Hand-written code should have natural signatures, not six integer registers, N stack slots and eight
+vector registers.
+
+- `svm_rewrite.hpp`: a declaration macro that takes the VA, the return kind and the argument kinds
+  (`i64`, `ptr`, `f32`, `f64`, `m128`, `i128`, `xmm2`) and generates the `svm_va_X` adapter that
+  unpacks the lifter's signature into a normal C++ call.
+- The adapter is generated code, so it is covered once by a unit test per kind, not per function.
+- Return kinds must agree with section 3.2 so adapters and lifted callers see the same thing.
+
+### 1.5 Linked verification in the kit (M)
+
+Group parity needs the lifted reference to run with its real callees, not mocks. The SysV README
+used to mention a `diff_sysv_linked` tier, but the kit has no linked verifier yet.
+
+- Add `sysvmatch.link_verify`: link a function's lifted body with all of its verified transitive callees
+  and run the differential check with those callees unmocked.
+- This is also what catches seam bugs such as the stack-arity mismatch before a boot does.
+
+### 1.6 Parity harness (L)
+
+`sysvmatch.parity` compares a rewritten body, or a whole group, with a reference.
+
+- **Reference modes.** `original`: the original bytes in the sandbox, with the same seeds, mocks and
+  write-set comparison as `diff_sysv`. `lifted`: the group's lifted bodies linked together (1.5), for
+  groups whose internals cannot be mocked one by one.
+- **What is compared.** Return values, memory written outside the function's own stack frame, and the
+  sequence and arguments of calls that leave the group. Stack scratch and red-zone contents are excluded,
+  because a rewrite is not required to reproduce dead stores. The exclusions are declared per group and
+  recorded with the evidence.
+- **Mutation gate.** The existing gate (`min_kill >= 0.85`) runs against the parity cases with mutants of
+  the rewritten source, so a parity suite that cannot tell a broken rewrite from a good one is rejected.
+
+### 1.7 Recorded inputs (L)
+
+Synthesized seeds reach leaf logic well and object-heavy logic badly. Recorded inputs close that gap.
+
+- A build flag instruments chosen boundary functions to log their integer and vector arguments, a
+  bounded snapshot of each pointer argument's target (size from `struct_layouts` when known), the return
+  value and the outgoing call trace.
+- Traces are plain files under `traces/<group>/`. The format goes in `docs/FORMATS.md`.
+- `seeding` gains a loader that turns a trace record into a case, so recorded and synthesized cases run
+  through the same sandbox path.
+- Traces come from a real run of a target, so they stay in the project's work tree and never in this
+  repository.
+
+### Exit criteria
+
+- A synthetic ELF with a small "class" (initializer, two methods, one helper) is rewritten as natural
+  C++ in the test suite. Parity passes, a seeded bug fails parity, and the mutation gate holds.
+- The helper is absorbed; giving it an outside caller makes the build fail with the VA named.
+- Hybrid and `--complete` builds of the synthetic corpus both link the rewritten body.
+
+---
+
+## Phase 2: de-obfuscation you can trust
+
+**Goal.** Every de-obfuscated body that is compiled into a build has its own evidence, and passes are
+easy to add and to blame.
+
+**Today.** `deobfuscate.py` is about 1,200 lines of regular-expression passes over emitted C++ text.
+Its equivalence check has four gaps:
+
+- it runs on a sample (500 functions by default), while the fused build compiles every de-obfuscated
+  body;
+- it re-lifts the function and de-obfuscates that, so it does not test the text that is compiled;
+- it does not cover direct-callee fusion, which the build applies in the same pass;
+- a function whose cases all fault counts as skipped, not failed.
+
+### 2.1 Verify what ships (M)
+
+- Check the exact text the build compiles: after supersede-stripping, arity reconciliation,
+  de-obfuscation and direct-callee fusion.
+- Cache results by content: SHA-256 of the raw body, plus the pass set and its versions. A rebuild
+  re-checks only what changed.
+- Record `pass`, `fail` or `unproven` per function. The build compiles the de-obfuscated body only on
+  `pass` and falls back to the raw body otherwise. That needs per-function emission; today the unit is a
+  whole shard.
+- The build report gets `deobf_fail` and `deobf_unproven` counts. A strict flag fails the build when
+  either is non-zero.
+
+### 2.2 A cheap proof tier (S)
+
+Most passes are syntactic: dead flag removal, label and `goto` cleanup, redundant casts. For these,
+compile the raw and the de-obfuscated body at the same optimization level and compare the object code
+after normalizing relocations. Identical code needs no test cases (`evidence = obj_identical`). The
+remaining functions go to the binary-vs-binary SMT prover, which already exists, and then to differential
+execution.
+
+### 2.3 Pass framework (M)
+
+- One class per pass: name, version, `apply`, and the statistics it reports.
+- On a failed function, re-run with one pass disabled at a time to find the pass at fault. Record it and
+  quarantine that pass for that function, so one bad rewrite does not cost the function every other pass.
+- Each pass gets a unit test with a body it must change and a body it must leave alone.
+
+### 2.4 An intermediate representation (L)
+
+Regular expressions over C++ text are the reason passes are hard to write and easy to get subtly wrong.
+
+- The lifter emits a statement-level IR next to the text: blocks, assignments, loads and stores, calls,
+  branches, switches, returns, flag definitions and uses, and stack-slot accesses.
+- Passes work on the IR; one printer emits the C++.
+- Migration in three steps, each with both end-to-end tests green: (1) emit IR and text from the same
+  lifter events, and test that printing the IR gives object-identical code; (2) port the passes one at a
+  time; (3) delete the text passes.
+- The IR is the prerequisite for sharing passes with the PE kit (phase 4).
+
+### 2.5 Passes that lead toward rewriting (M each, in this order)
+
+1. **Stack-slot promotion.** Simulated stack slots whose address does not escape become named locals.
+2. **Parameter recovery.** Internal calls drop the unused parts of the register signature, using the ABI
+   index.
+3. **Field naming.** `rd<T>(obj + 0x48)` becomes a member access when a layout is known.
+4. **Virtual-call naming.** `call [vtbl + 8*n]` becomes a named slot when the class is known.
+5. **Switch recovery.** Address-keyed `switch` statements become dense `case 0..n`.
+6. **Call-argument typing.** Pointer, integer and floating-point arguments are told apart at call sites.
+
+Each one is only worth doing once 2.1 can prove it per function.
+
+### 2.6 Symbol and type recovery (M)
+
+The kit consumes `recovered_symbols.json` (function names and struct layouts) but cannot produce it.
+Add `sysvmatch.recover_symbols` with the target-independent sources:
+
+- Itanium RTTI: typeinfo names give class names, and vtables give ownership of methods.
+- Constructors and destructors, recognized by vtable-pointer stores.
+- String cross-references (assertion and log strings) as name hints.
+- Field layouts inferred from the offsets and widths that a class's methods access.
+
+Document the file's schema in `docs/FORMATS.md`. The PE kit gets the MSVC RTTI equivalent in phase 4.
+
+### Exit criteria
+
+- In a build of the synthetic corpus, every de-obfuscated body has `obj_identical`, SMT or differential
+  evidence, or was replaced by its raw body. `deobf_unproven` is zero.
+- A deliberately wrong pass is caught, attributed to itself, and quarantined, in a test.
+- A synthetic C++ ELF with RTTI gets its class and method names recovered.
+
+---
+
+## Phase 3: fusion features
+
+### 3.1 Coverage of a real run (S)
+
+Knowing which functions actually executed orders everything else: what to verify first, what to rewrite
+first, what a fault report means.
+
+- `build_corpus --coverage` compiles shards with one flag per function (clang's
+  `-fsanitize-coverage=func,inline-bool-flag,pc-table`, so no source edits and it survives ThinLTO).
+- The runtime writes the flags and the PC table at exit. `sysvmatch.coverage` maps PCs to guest VAs and
+  merges runs into `reports/live_coverage.json`.
+- `batch_runner` and `lift_complete` accept that file to order their queues: executed and unverified
+  first.
+
+### 3.2 One return kind per function (M)
+
+A caller and a callee that disagree on the return kind (`i64`, `xmm`, `xmm2`, `i128`) are the largest
+class in the `--complete` risk ledger.
+
+- `abi_index` decides one kind per function from the callee's body and every caller's use of the result,
+  and writes it to `abi_signatures.json`.
+- The lifter uses it in three places: the definition, the bridge declaration and fused direct calls.
+  Per-call-site reinterpretation goes away.
+- Callers that read `rdx` or `xmm1` after a call get the two-register return form through liveness.
+- The PIC-duplicate parser accepts bodies with any return type.
+- `build_corpus --strict-abi` fails when the risk ledger is not empty.
+
+### 3.3 Faults that name themselves (S)
+
+- `svm_lift_fault(kind, va, value)` replaces `__builtin_trap()` in switch defaults, the alloca guard and
+  the missing-function bridge. It prints the kind and the guest VA, then aborts.
+- The standalone diagnostics handler also logs breakpoints, and lists stack words that point into the
+  host image, which still works when a frame has smashed its own return address.
+- `sysvmatch.symbolize` turns a fault log plus the linker map into guest VA and shard path.
+
+### 3.4 Exceptions and non-local jumps (L)
+
+With no original unwind tables mapped, guest C++ exceptions need native ones.
+
+- Parse `.gcc_except_table` call-site tables for functions that have landing pads.
+- Lift a covered call as `try { call } catch (svm::GuestException& e) { ...; goto landing_pad; }`.
+  Cleanup pads become catch-all and rethrow.
+- Shims: `__cxa_throw` throws `svm::GuestException`, `_Unwind_Resume` rethrows, and type matching walks
+  the guest's own typeinfo objects.
+- `setjmp`/`longjmp` already work through `returns_twice` bridges; add a test.
+- Test: a synthetic ELF that throws across two frames, with a cleanup pad and a typed catch.
+
+### 3.5 A standalone run in CI (M)
+
+The four boot-found bugs would have been caught by any standalone run. CI should do one.
+
+- `build_corpus` gets a host-ELF output mode next to COFF, so the fused corpus of the synthetic ELF links
+  on Linux.
+- The test maps the guest data with `svm_standalone_image.hpp` (mmap hooks), calls each entry point, and
+  compares with the original shared object loaded normally.
+- This also becomes the harness for 3.4.
+
+### 3.6 `build_corpus` as staged passes (M)
+
+The script is about 1,900 lines with one long `main`. Split it into stages with a manifest between them:
+collect, gate, supersede, reconcile arity, de-obfuscate, rewrite code pointers, emit dispatch, compile,
+link. Each stage becomes unit-testable the way `reconcile_call_arity` is now, outputs become
+deterministic, and rebuilds can skip unchanged stages by content hash. This is also the form the PE kit
+can reuse.
+
+### 3.7 ARM64 complete corpus (M)
+
+Lift the x86-64-only guard on `--complete`: portable missing-function bridge, portable `svm_fp_*`
+exports, portable alloca zone. CI cross-compiles the synthetic corpus for `aarch64`.
+
+### 3.8 Memory ordering on weakly ordered hosts (investigation)
+
+Lifted code uses plain loads and stores. Guest code that relies on x86 total store ordering without a
+`lock` prefix can misbehave on ARM64. First step: a report of functions that touch shared memory in
+loops without locked instructions. A decision on an ordered-access mode follows from its size.
+
+### Exit criteria
+
+- CI builds and runs a standalone corpus, including a C++ exception test.
+- The ABI risk ledger is empty for the synthetic corpus, and `--strict-abi` is on in CI.
+- A forced fault in a test prints its guest VA.
+
+---
+
+## Phase 4: one core, two front ends
+
+**Today.** The kits share ideas and nothing else:
+
+| Component | `x64match` | `sysvmatch` |
+|---|---|---|
+| Lifter | 9,500 lines | 3,000 lines |
+| Prover | 5,500 lines | 500 lines |
+| Case synthesis | 12,500 lines | 2,500 lines |
+| Ledger, indexer, sandbox | separate | separate |
+| De-obfuscation, fusion, standalone | none | yes |
+
+**Target shape.** A shared package with plug-ins:
+
+- `ir` and the C++ printer (from 2.4);
+- x86 semantics: instruction to IR, one flag model;
+- ABI plug-ins: Win64 and SysV;
+- container plug-ins: PE (unwind data, import table) and ELF (`eh_frame`, PLT/GOT);
+- platform profiles for container quirks, selected in `target.json`. The console-specific relocation
+  and import handling in `sysvmatch` moves into one;
+- ledger, tiers, progress;
+- de-obfuscation passes;
+- corpus fusion with output plug-ins (COFF DLL, COFF static library, host ELF);
+- one command-line entry point with a subcommand per stage.
+
+**Order.** Each step keeps both end-to-end tests green.
+
+1. **Ledger, tiers, progress (S).** Smallest, and phase 1.1 touches them anyway.
+2. **Clean up `x64match` (M).** Replace star imports with explicit ones; delete translator generations
+   that nothing reaches. Measure reachability with coverage of the end-to-end test and of a larger
+   private corpus before deleting anything.
+3. **Fusion for PE (M).** `decomp_kit` output goes through the staged `build_corpus` (3.6), and
+   `dx12_port_kit/tools/gen_link_artifacts.py` consumes the same dispatch manifest.
+4. **De-obfuscation for PE (M).** Needs the IR.
+5. **Shared x86 semantics (L).** The riskiest step. Port the smaller SysV lifter first, run old and new
+   side by side on both synthetic corpora and on a private corpus, and switch only when the output is
+   object-identical.
+
+---
+
+## Phase 5: project hygiene
+
+- **Licence (S, needs a decision).** Only `dx12_port_kit/rust/` has one (GPL-3.0-or-later). The Python
+  and C++ parts have none, so nobody else may legally reuse them. The runtime headers are compiled into
+  users' binaries, which argues for a permissive licence there (MIT or Apache-2.0); the alternative is
+  GPL-3.0-or-later throughout, matching the Rust crates.
+- **Credits (S).** A `NOTICE` file for code derived from other projects.
+- **Target-independence check (S).** A script, run in CI, that fails on address-shaped constants outside
+  tests, absolute user paths, and a deny-list of names kept outside the repository.
+- **Formats (S).** `docs/FORMATS.md` gains the override manifest, the rewrite-group manifest, the trace
+  format and `recovered_symbols.json`.
+- **Contributing guide (S).** How to run each test suite, and rule 2 above.
+- **Versioning (S).** Tags and a changelog, so a project can pin the kit.
+
+---
+
+## Order of work
+
+```
+3.1 coverage, 3.3 faults        small, useful immediately
+        |
+1.1-1.2 ledger + override manifest
+        |
+1.5 linked verification ----> 1.3-1.4 groups + adapters ----> 1.6 parity ----> 1.7 recorded inputs
+        |
+3.5 standalone run in CI ----> 3.2 return kinds ----> 3.4 exceptions
+        |
+2.1-2.3 verify what ships, cheap proofs, pass framework
+        |
+2.4 IR ----> 2.5 passes, 2.6 symbol recovery
+        |
+3.6 staged build_corpus ----> phase 4
+```
+
+The licence decision blocks nothing and can be made at any time.
+
+| Milestone | Contains | Done when |
+|---|---|---|
+| M1 | 3.1, 3.3, 1.1, 1.2 | a run reports what executed; overrides carry evidence in both build modes |
+| M2 | 1.3 to 1.6, 3.5 | a synthetic subsystem is rewritten, proven and fused; CI runs a standalone corpus |
+| M3 | 2.1 to 2.3, 3.2 | no unproven de-obfuscated body ships; ABI risk ledger empty on the synthetic corpus |
+| M4 | 2.4 to 2.6, 1.7, 3.4 | passes run on the IR; recorded inputs drive parity; exceptions work standalone |
+| M5 | 3.6, 3.7, phase 4 | the PE kit de-obfuscates and fuses through the shared core |
+
+## Open questions
+
+1. Which licence for the Python and C++ parts?
+2. Should a hybrid build accept a rewritten body before its whole group has parity evidence, or only
+   whole groups?
+3. Minimum supported Python: the packages declare 3.10, CI tests 3.12 and 3.14.
+4. Name of the shared core package in phase 4.

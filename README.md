@@ -13,16 +13,20 @@ A self-contained, binary-agnostic monorepo combining:
 - `sysv_decomp_kit/`: Python package (`sysvmatch`), native sandbox (`sysvmatch/sandbox/`), header-only runtime and standalone loader (`sysvmatch/runtime/include/`), and an end-to-end test on a synthetic ELF (`sysv_decomp_kit/tests/test_end_to_end.py`). See [sysv_decomp_kit/README.md](sysv_decomp_kit/README.md) and [sysv_decomp_kit/docs/FINDINGS.md](sysv_decomp_kit/docs/FINDINGS.md).
 - `dx12_port_kit/` — CMake + Clang/lld-link + Rust workspace + PowerShell build bootstrap (`scripts/build_win64.ps1`) + host FFI & generator tests (`tests/test_host_prep.cpp`, `tests/test_gen_link_artifacts.py`). See [dx12_port_kit/README.md](dx12_port_kit/README.md).
 
-## Quick Verification (macOS / Linux / Windows)
+## Quick Verification
+
+The two decompilation kits run on Linux (or WSL) x86-64; `decomp_kit` also runs on macOS. The Rust crates and
+the generator tests run anywhere; the C++ host tests need Windows. CI runs all of them (`.github/workflows/ci.yml`).
 
 ```bash
 # 1. Decompilation & Verification Kit (synthetic PE end-to-end: indexing, CFG lift, Win64 diff, Z3 SMT, mutation)
 python3 -m pip install -r decomp_kit/requirements.txt
 python3 -u decomp_kit/tests/test_end_to_end.py
+python3 -u decomp_kit/tests/test_no_undefined_globals.py
 
 # 1b. SysV ELF kit (Linux / WSL x86-64 with clang: synthetic ELF index, lift, sandbox diff, mutation)
 python3 -m pip install -r sysv_decomp_kit/requirements.txt
-(cd sysv_decomp_kit && python3 -m pytest -q tests/test_end_to_end.py)
+(cd sysv_decomp_kit && python3 -m pytest -q tests)
 
 # 2. Rust Asset Crates (x64port-formats, x64port-assets)
 cd dx12_port_kit/rust
@@ -36,6 +40,11 @@ cmake --build build
 ./build/x64port_host_tests
 python3 -u tests/test_gen_link_artifacts.py
 ```
+
+## Roadmap
+
+[docs/ROADMAP.md](docs/ROADMAP.md) plans the stages after a verified lift: de-obfuscation that is proven per
+function, hand-written replacements with parity evidence, and the remaining fusion features.
 
 ## Licensing Notice
 
