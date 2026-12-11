@@ -578,6 +578,10 @@ def check_patch_safe(
 
 
 COMPLETE_SHARD_DIR_PREFIX = "complete_unverified"
+# --complete only, highest priority: bodies that supersede an existing (possibly verified) body, for
+# example a re-lift made after a lifter fix. First definition wins, so these shadow the stale copy, and
+# the stale copy is removed during de-obfuscation (see strip_superseded_defs).
+COMPLETE_OVERRIDE_DIR = "complete_overrides"
 PIC_DUPS_DIR = "pic_dups"
 
 
@@ -592,7 +596,8 @@ def collect_shards(include_complete: bool = False) -> tuple[list[Path], list[Pat
     target.json `shard_priority` lists stage-dir name prefixes, highest first (put re-verification and
     ABI-upgrade passes ahead of the stages they supersede); unlisted dirs follow alphabetically, then
     `complete_unverified*` (lifted_unverified tier, only with include_complete), then `pic_dups`
-    (alias stubs for byte-identical PIC functions) last.
+    (alias stubs for byte-identical PIC functions) last. With include_complete, `complete_overrides`
+    comes before everything else.
     """
     root = shards_root()
     if not root.is_dir():
@@ -600,11 +605,16 @@ def collect_shards(include_complete: bool = False) -> tuple[list[Path], list[Pat
     prio = list(_T.get_target().shard_priority)
     all_dirs = [
         d for d in root.iterdir()
-        if d.is_dir() and (include_complete or not d.name.startswith(COMPLETE_SHARD_DIR_PREFIX))
+        if d.is_dir() and (
+            include_complete
+            or not (d.name.startswith(COMPLETE_SHARD_DIR_PREFIX) or d.name == COMPLETE_OVERRIDE_DIR)
+        )
     ]
 
     def priority_key(p: Path) -> tuple[int, str]:
         nm = p.name
+        if nm == COMPLETE_OVERRIDE_DIR:
+            return (-1, nm)
         if nm == PIC_DUPS_DIR:
             return (len(prio) + 2, nm)
         if nm.startswith(COMPLETE_SHARD_DIR_PREFIX):
@@ -702,6 +712,167 @@ def compile_one(
 _DEOBF_SYMS = None
 _DEOBF_DIRECT_MAP: dict[int, tuple[str, str, int]] | None = None
 _DEOBF_CODEPTR_VAS: frozenset[int] | None = None
+_DEOBF_SUPERSEDED_VAS: frozenset[int] | None = None
+_DEOBF_DEF_NSTK: dict[int, int] | None = None
+_SHARD_DEF_RE = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?[A-Za-z0-9_:]+\s+svm_va_([0-9a-fA-F]{8})\s*\(')
+
+
+def shard_defined_vas(text: str) -> set[int]:
+    lines = text.splitlines()
+    return {int(m.group(1), 16) for i, ln in enumerate(lines)
+            if (m := _SHARD_DEF_RE.match(ln)) and _is_real_definition(lines, i)}
+
+
+_ARITY_DECL_RE = re.compile(
+    r'^(extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?[A-Za-z0-9_:]+\s+((?:__)?svm_va_([0-9a-fA-F]{8}))\s*\()([^)]*)(\).*)$'
+)
+_ARITY_CAST_RE = re.compile(
+    r'reinterpret_cast<([A-Za-z0-9_:]+)\(SVM_SYSV_ABI \*\)\(([^)]*)\)>\(reinterpret_cast<uintptr_t>\(((?:__)?svm_va_([0-9a-fA-F]{8}))\)\)\('
+)
+_ARITY_CALL_RE = re.compile(r'(?<![A-Za-z0-9_])((?:__)?svm_va_([0-9a-fA-F]{8}))\(')
+_ARITY_REF_RE = re.compile(r'(?<![A-Za-z0-9_])((?:__)?svm_va_[0-9a-fA-F]{8})\b')
+_STK_ARG_RE = re.compile(r"^svm::rd<uint64_t>\(rsp \+ (\d+)ULL\)$")
+
+
+def _split_call_args(s: str, open_idx: int) -> tuple[list[str], int] | None:
+    """Top-level args of the call whose `(` is at `open_idx`; returns (args, index of the closing `)`)."""
+    depth, start, args = 0, open_idx + 1, []
+    for i in range(open_idx, len(s)):
+        c = s[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                args.append(s[start:i].strip())
+                return args, i
+        elif c == "," and depth == 1:
+            args.append(s[start:i].strip())
+            start = i + 1
+    return None
+
+
+def reconcile_call_arity(text: str, def_nstk: dict[int, int]) -> tuple[str, int, int]:
+    """--complete: widen short-arity declarations/calls of other TUs' functions to the definition's stack arity.
+
+    A caller lifted before its callee's ABI was known passes the default 4 stack args, while the callee
+    body reads more (for example a by-value iterator pair in slots 2..5): the extra slots were whatever
+    the caller's native frame held. Both the bridge (`__svm_va_X`) and pre-fused direct (`svm_va_X`) forms
+    are widened; the missing args are the caller's own simulated outgoing slots
+    `svm::rd<uint64_t>(rsp + 8*(k+1))`, exactly where the guest caller stored them. A symbol is only
+    widened in a file when every reference there is a call site of that standard form (otherwise it is
+    left as-is and counted as skipped).
+    Returns (text, call sites widened, call sites skipped).
+    """
+    lines = text.split("\n")
+    decl_n: dict[str, int] = {}  # symbol -> stack args it is declared with (only short ones)
+    sym_va: dict[str, int] = {}
+    for ln in lines:
+        m = _ARITY_DECL_RE.match(ln)
+        if m:
+            name, va = m.group(2), int(m.group(3), 16)
+            ps = [x.strip() for x in m.group(4).split(",")]
+            n_u = sum(1 for x in ps if x == "uint64_t")
+            if va in def_nstk and len(ps) == n_u + 8 and all(x == "__m128" for x in ps[n_u:]) and n_u - 6 < def_nstk[va]:
+                if name in decl_n and decl_n[name] != n_u - 6:
+                    decl_n[name] = -1  # inconsistent duplicate declarations: leave alone
+                else:
+                    decl_n[name] = n_u - 6
+                sym_va[name] = va
+    decl_n = {k: v for k, v in decl_n.items() if v >= 0}
+    if not decl_n:
+        return text, 0, 0
+
+    def plan_line(ln: str):
+        sites, bad, cast_spans = [], set(), []
+        for cm in _ARITY_CAST_RE.finditer(ln):
+            cast_spans.append((cm.start(), cm.end()))
+            if cm.group(3) in decl_n:
+                sites.append((cm.end() - 1, cm.group(3), cm))
+        for m in _ARITY_CALL_RE.finditer(ln):
+            if m.group(1) in decl_n and not any(a <= m.start() < b for a, b in cast_spans):
+                sites.append((m.end() - 1, m.group(1), None))
+        ok, spans = [], []
+        for oi, name, cm in sites:
+            r = _split_call_args(ln, oi)
+            n_old = decl_n[name]
+            if r is None or len(r[0]) != 6 + n_old + 8:
+                bad.add(name)
+                continue
+            offs = [int(mm.group(1)) if (mm := _STK_ARG_RE.match(a)) else -1 for a in r[0][6 : 6 + n_old]]
+            if offs != [8 * (k + 1) for k in range(n_old)]:
+                bad.add(name)
+                continue
+            spans.append((oi, r[1], name))
+            ok.append((oi, name, cm, r))
+        for oi, ci, name in spans:  # nested widenable calls would invalidate indices: leave both alone
+            inner = {n2 for o2, _c2, n2 in spans if oi < o2 < ci}
+            if inner:
+                bad.update(inner | {name})
+        return ok, bad
+
+    plans = [plan_line(ln) if "svm_va_" in ln and not _ARITY_DECL_RE.match(ln) else ([], set()) for ln in lines]
+    bad_syms: set[str] = set().union(*(b for _, b in plans))
+    # Every textual reference outside a declaration must be a widenable call site, or the widened
+    # declaration would no longer match it.
+    refs: dict[str, int] = {}
+    for ln in lines:
+        if not _ARITY_DECL_RE.match(ln):
+            for rm in _ARITY_REF_RE.finditer(ln):
+                refs[rm.group(1)] = refs.get(rm.group(1), 0) + 1
+    sites_ok: dict[str, int] = {}
+    for ok, _b in plans:
+        for st in ok:
+            sites_ok[st[1]] = sites_ok.get(st[1], 0) + 1
+    bad_syms |= {n for n in decl_n if refs.get(n, 0) != sites_ok.get(n, 0)}
+    # The bridge and direct names of one function are fused into one name later: widen both or neither.
+    bad_vas = {sym_va[n] for n in bad_syms if n in sym_va}
+    widen = {n for n in decl_n if sym_va[n] not in bad_vas}
+    n_skip = sum(refs.get(n, 0) for n in decl_n if n not in widen)
+    n_done = 0
+    for li, ln in enumerate(lines):
+        m = _ARITY_DECL_RE.match(ln)
+        if m:
+            if m.group(2) in widen:
+                lines[li] = m.group(1) + ", ".join(["uint64_t"] * (6 + def_nstk[sym_va[m.group(2)]]) + ["__m128"] * 8) + m.group(5)
+            continue
+        ok = [st for st in plans[li][0] if st[1] in widen]
+        for oi, name, cm, (args, close_i) in sorted(ok, key=lambda st: -st[0]):  # right-to-left keeps indices valid
+            n_old, n_new = decl_n[name], def_nstk[sym_va[name]]
+            extra = [f"svm::rd<uint64_t>(rsp + {8 * (k + 1)}ULL)" for k in range(n_old, n_new)]
+            new_args = args[: 6 + n_old] + extra + args[6 + n_old :]
+            ln = ln[:oi] + "(" + ", ".join(new_args) + ")" + ln[close_i + 1 :]
+            if cm is not None:
+                tys = ",".join(["uint64_t"] * (6 + n_new) + ["__m128"] * 8)
+                ln = ln[: cm.start()] + f"reinterpret_cast<{cm.group(1)}(SVM_SYSV_ABI *)({tys})>(reinterpret_cast<uintptr_t>({name}))" + ln[cm.end() - 1 :]
+            n_done += 1
+        lines[li] = ln
+    return "\n".join(lines), n_done, n_skip
+
+
+def strip_superseded_defs(text: str, vas: frozenset[int]) -> tuple[str, int]:
+    """Drop whole `svm_va_X` definitions for X in `vas` (an override shard holds the replacement body).
+
+    Lifted shards reach other functions only through `__svm_va_X` bridge declarations, so removing a body
+    leaves no dangling same-TU reference; a stale one would fail the -Werror compile rather than link wrong.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    dropped = 0
+    i, n = 0, len(lines)
+    while i < n:
+        m = _SHARD_DEF_RE.match(lines[i])
+        if m and int(m.group(1), 16) in vas and _is_real_definition(lines, i):
+            j = i
+            if not lines[i].rstrip().endswith("}"):
+                while j + 1 < n and not lines[j].startswith("}"):
+                    j += 1
+            dropped += 1
+            i = j + 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out) + ("\n" if text.endswith("\n") else ""), dropped
 
 # `lea reg, [rip+func]` lifts to `reg = static_cast<uint64_t>(svm::va(0xFUNC));`: a guest .text address.
 # With no original code mapped that address is PAGE_NOACCESS, so --complete builds rewrite it to the
@@ -738,8 +909,11 @@ def rewrite_code_ptrs(txt: str, codeptr_vas: frozenset[int] | set[int]) -> tuple
     return out, used
 
 
-def _init_deobf_worker(direct_map_path: str, codeptr_vas: list[int] | None = None) -> None:
-    global _DEOBF_SYMS, _DEOBF_DIRECT_MAP, _DEOBF_CODEPTR_VAS
+def _init_deobf_worker(
+    direct_map_path: str, codeptr_vas: list[int] | None = None, superseded_vas: list[int] | None = None,
+    def_nstk: dict[int, int] | None = None,
+) -> None:
+    global _DEOBF_SYMS, _DEOBF_DIRECT_MAP, _DEOBF_CODEPTR_VAS, _DEOBF_SUPERSEDED_VAS, _DEOBF_DEF_NSTK
     _DEOBF_SYMS = _load_recovered_syms()
     p = Path(direct_map_path)
     if p.exists():
@@ -748,6 +922,8 @@ def _init_deobf_worker(direct_map_path: str, codeptr_vas: list[int] | None = Non
     else:
         _DEOBF_DIRECT_MAP = None
     _DEOBF_CODEPTR_VAS = frozenset(codeptr_vas) if codeptr_vas else None
+    _DEOBF_SUPERSEDED_VAS = frozenset(superseded_vas) if superseded_vas else None
+    _DEOBF_DEF_NSTK = def_nstk or None
 
 
 def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int], list[int], list[int]]:
@@ -757,6 +933,11 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
     assert _DEOBF_SYMS is not None
     sym_map, struct_layouts = _DEOBF_SYMS
     raw_txt = src_p.read_text("utf-8", errors="replace")
+    if _DEOBF_SUPERSEDED_VAS and src_p.parent.name != COMPLETE_OVERRIDE_DIR:
+        raw_txt, _n_dropped = strip_superseded_defs(raw_txt, _DEOBF_SUPERSEDED_VAS)
+    n_widened = n_wskip = 0
+    if _DEOBF_DEF_NSTK:
+        raw_txt, n_widened, n_wskip = reconcile_call_arity(raw_txt, _DEOBF_DEF_NSTK)
     deob_txt, stats = deobfuscate_shard_cpp(
         raw_txt,
         sym_map=sym_map,
@@ -770,6 +951,8 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
     if rebuild or not dst_p.exists() or dst_p.read_text("utf-8", errors="replace") != deob_txt:
         dst_p.write_text(deob_txt, encoding="utf-8")
     rem_callees = [int(hva, 16) for _rt, hva in CALLEE_RE.findall(deob_txt)]
+    stats["arity_widened"] = n_widened
+    stats["arity_skipped"] = n_wskip
     return stats, rem_callees, sorted(used_fp)
 
 
@@ -1220,9 +1403,27 @@ def main() -> None:
 
     codeptr_vas: frozenset[int] = frozenset(table_sym_by_va) if args.complete else frozenset()
     codeptr_used: set[int] = set()
+    # --complete: bodies in the override dir replace same-VA bodies elsewhere (removed during de-obfuscation).
+    superseded_vas: frozenset[int] = frozenset()
+    if args.complete:
+        superseded_vas = frozenset().union(*(
+            shard_defined_vas(sp.read_text("utf-8", errors="replace")) for sp in shards if sp.parent.name == COMPLETE_OVERRIDE_DIR
+        ))
+        if superseded_vas and not (args.deobfuscate and args.arch == "x86_64" and args.shard_limit <= 0):
+            raise SystemExit(f"{COMPLETE_OVERRIDE_DIR} needs the de-obfuscation pass (it removes the superseded bodies)")
+        print(f"[win-dll] complete overrides: {len(superseded_vas)} bodies supersede earlier copies")
+    # --complete: callers lifted before their callee's stack arity was known get widened call sites.
+    def_nstk: dict[int, int] = (
+        {va: n - 14 for va, (_s, _r, n) in def_sig_by_va.items() if n - 14 > 4} if args.complete else {}
+    )
+    arity_widened = arity_skipped = 0
 
     # 1. Generate COFF-compatible canonical PIC file
     pic_text = "\n".join(sorted(pic_bodies.values())) + "\n"
+    if def_nstk:
+        pic_text, _pw, _ps = reconcile_call_arity(pic_text, def_nstk)
+        arity_widened += _pw
+        arity_skipped += _ps
     if codeptr_vas:
         pic_text, pic_fp = rewrite_code_ptrs(pic_text, codeptr_vas)
         codeptr_used |= pic_fp
@@ -1265,9 +1466,12 @@ def main() -> None:
         deobf_workers = min(12, os.cpu_count() or 8)
         with ProcessPoolExecutor(
             max_workers=deobf_workers, initializer=_init_deobf_worker,
-            initargs=(str(DIRECT_CALLEE_MAP_PATH), sorted(codeptr_vas) or None),
+            initargs=(str(DIRECT_CALLEE_MAP_PATH), sorted(codeptr_vas) or None, sorted(superseded_vas) or None,
+                      def_nstk or None),
         ) as dex:
             for st, rem_callees, used_fp in dex.map(_deobfuscate_shard_task, tasks, chunksize=8):
+                arity_widened += st.get("arity_widened", 0)
+                arity_skipped += st.get("arity_skipped", 0)
                 bridge_callees.update(rem_callees)
                 codeptr_used.update(used_fp)
                 for k in (
@@ -1442,6 +1646,9 @@ def main() -> None:
         corpus_agg["dispatch_entries"] = len(table_entries)
         if args.complete:
             corpus_agg["complete_mode"] = True
+            corpus_agg["complete_overrides"] = len(superseded_vas)
+            corpus_agg["arity_widened_call_sites"] = arity_widened
+            corpus_agg["arity_skipped_call_sites"] = arity_skipped
             corpus_agg["code_ptrs_rewritten"] = len(codeptr_used)
             corpus_agg["missing_guest_fns"] = [f"0x{v:08x}" for v in missing_guest_vas]
             risk_kinds: dict[str, int] = {}

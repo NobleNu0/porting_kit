@@ -67,6 +67,122 @@ API uint64_t sum_array(const uint32_t* p, uint64_t n) {
 API uint64_t caller(uint64_t a, uint64_t b) { return add_mix(a, b) + popcount_loop(a ^ b); }
 
 API double lerp(double a, double b, double t) { return a + (b - a) * t; }
+
+/* Dynamic alloca: the VLA makes the compiler emit `mov rsp, reg`, and the buffer is handed to a callee. */
+API uint64_t sum_buf(const uint64_t* p, uint64_t n) {
+    uint64_t s = 0;
+    for (uint64_t i = 0; i < n; ++i) s += p[i] * (i + 1);
+    return s;
+}
+
+API uint64_t vla_sum(uint64_t n, uint64_t seed) {
+    n = (n & 15) + 1;
+    uint64_t buf[n];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = seed + i * 3;
+    return sum_buf(buf, n) ^ n;
+}
+
+/* Hand-written control flow the C compiler will not reliably produce (see tests below). */
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+
+    /* jt_tail(edi=op, rsi=obj, rdx=x): a jump-table switch whose arm 2 ends in a virtual tail call.
+       The indirect `jmp rax` there loads rax from memory; it is not a second table dispatch. */
+    ".globl jt_tail\n"
+    ".type jt_tail,@function\n"
+    "jt_tail:\n"
+    "    .cfi_startproc\n"
+    "    cmp edi, 3\n"
+    "    ja .Ljt_tail_def\n"
+    "    mov eax, edi\n"
+    "    lea rcx, [rip + .Ljt_tail_tab]\n"
+    "    movsxd rax, dword ptr [rcx + rax*4]\n"
+    "    add rax, rcx\n"
+    "    jmp rax\n"
+    ".Ljt_tail_0:\n"
+    "    lea rax, [rdx + 1]\n"
+    "    ret\n"
+    ".Ljt_tail_1:\n"
+    "    lea rax, [rdx + rdx*2]\n"
+    "    ret\n"
+    ".Ljt_tail_2:\n"
+    "    mov rax, qword ptr [rsi]\n"
+    "    mov rdi, rdx\n"
+    "    mov rax, qword ptr [rax + 16]\n"
+    "    jmp rax\n"
+    ".Ljt_tail_3:\n"
+    "    lea rax, [rdx - 7]\n"
+    "    ret\n"
+    ".Ljt_tail_def:\n"
+    "    xor eax, eax\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size jt_tail, .-jt_tail\n"
+
+    /* jt_hoisted(edi=a, esi=b, rdx=x): two switches whose table bases are loaded up front into
+       different registers, the way optimizing compilers hoist them. */
+    ".globl jt_hoisted\n"
+    ".type jt_hoisted,@function\n"
+    "jt_hoisted:\n"
+    "    .cfi_startproc\n"
+    "    lea r8, [rip + .Ljt_h_tab2]\n"
+    "    lea r9, [rip + .Ljt_h_tab1]\n"
+    "    cmp edi, 2\n"
+    "    ja .Ljt_h_def\n"
+    "    mov eax, edi\n"
+    "    movsxd rax, dword ptr [r9 + rax*4]\n"
+    "    add rax, r9\n"
+    "    jmp rax\n"
+    ".Ljt_h_a0:\n"
+    "    add rdx, 11\n"
+    "    jmp .Ljt_h_second\n"
+    ".Ljt_h_a1:\n"
+    "    add rdx, 23\n"
+    "    jmp .Ljt_h_second\n"
+    ".Ljt_h_a2:\n"
+    "    xor rdx, 0x55\n"
+    ".Ljt_h_second:\n"
+    "    cmp esi, 2\n"
+    "    ja .Ljt_h_def\n"
+    "    mov eax, esi\n"
+    "    movsxd rax, dword ptr [r8 + rax*4]\n"
+    "    add rax, r8\n"
+    "    jmp rax\n"
+    ".Ljt_h_b0:\n"
+    "    lea rax, [rdx + rdx]\n"
+    "    ret\n"
+    ".Ljt_h_b1:\n"
+    "    lea rax, [rdx + 5]\n"
+    "    ret\n"
+    ".Ljt_h_b2:\n"
+    "    mov rax, rdx\n"
+    "    not rax\n"
+    "    ret\n"
+    ".Ljt_h_def:\n"
+    "    mov rax, -1\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size jt_hoisted, .-jt_hoisted\n"
+
+    ".section .rodata\n"
+    ".p2align 2\n"
+    ".Ljt_tail_tab:\n"
+    "    .long .Ljt_tail_0 - .Ljt_tail_tab\n"
+    "    .long .Ljt_tail_1 - .Ljt_tail_tab\n"
+    "    .long .Ljt_tail_2 - .Ljt_tail_tab\n"
+    "    .long .Ljt_tail_3 - .Ljt_tail_tab\n"
+    ".Ljt_h_tab1:\n"
+    "    .long .Ljt_h_a0 - .Ljt_h_tab1\n"
+    "    .long .Ljt_h_a1 - .Ljt_h_tab1\n"
+    "    .long .Ljt_h_a2 - .Ljt_h_tab1\n"
+    ".Ljt_h_tab2:\n"
+    "    .long .Ljt_h_b0 - .Ljt_h_tab2\n"
+    "    .long .Ljt_h_b1 - .Ljt_h_tab2\n"
+    "    .long .Ljt_h_b2 - .Ljt_h_tab2\n"
+    ".text\n"
+    ".att_syntax prefix\n"
+);
 """
 
 
@@ -118,7 +234,8 @@ def _by_name(rows, name):
 def test_index_discovers_functions_and_calls(index):
     rows, edges = index
     names = {r[2] for r in rows.values()}
-    for n in ("add_mix", "clamp_i", "popcount_loop", "dispatch", "sum_array", "caller", "lerp"):
+    for n in ("add_mix", "clamp_i", "popcount_loop", "dispatch", "sum_array", "caller", "lerp",
+              "sum_buf", "vla_sum", "jt_tail", "jt_hoisted"):
         assert n in names
     assert any(r[3] == "eh_frame" for r in rows.values()), "FDE discovery should find functions"
     assert edges >= 2  # caller -> add_mix, caller -> popcount_loop
@@ -141,16 +258,125 @@ def test_lift_and_compile_every_function(target, index):
         assert ok, (r[2], err[:400])
 
 
-@pytest.mark.parametrize("name", ["add_mix", "clamp_i", "popcount_loop", "dispatch", "caller", "lerp"])
-def test_differential_verification(target, index, name):
+def _lift(target, index, name):
+    from sysvmatch.lifter import lift_function
+    from sysvmatch.verify import _elf_va_to_off
+
+    rows, _ = index
+    va, r = _by_name(rows, name)
+    lr = lift_function(va, target.read(va, r[1]), symbol=f"svm_va_{va:08x}", elf_bytes=target.elf_bytes,
+                       va_to_off_fn=_elf_va_to_off)
+    assert lr.ok, (name, lr.failure_reason)
+    return lr
+
+
+def _verify(target, index, name):
     from sysvmatch.sandbox_client import SysvSandboxClient
     from sysvmatch.verify import verify_single_function
 
     rows, _ = index
     va, r = _by_name(rows, name)
-    code = target.read(va, r[1])
     with SysvSandboxClient() as sb:
-        out = verify_single_function(va, code, r[4], r[5], target.elf_bytes, sb)
+        return verify_single_function(va, target.read(va, r[1]), r[4], r[5], target.elf_bytes, sb)
+
+
+def test_indirect_tail_jump_is_not_a_second_switch(target, index, monkeypatch):
+    """`jmp reg` only dispatches a table when the register comes from `movsxd`/`add` table arithmetic."""
+    from sysvmatch import lifter
+
+    assert _lift(target, index, "jt_tail").cpp_code.count("switch (") == 1
+    monkeypatch.setattr(lifter, "_JT_REQUIRE_TABLE_DATAFLOW", False)
+    assert _lift(target, index, "jt_tail").cpp_code.count("switch (") == 2  # the bug this guards against
+    assert not _verify(target, index, "jt_tail").verified  # and differential execution catches it
+
+
+def test_hoisted_table_bases_follow_the_indexed_register(target, index, monkeypatch):
+    """Each switch reads the table whose base is in the register its `movsxd` indexes."""
+    from sysvmatch import lifter
+
+    fixed = _lift(target, index, "jt_hoisted").cpp_code
+    assert fixed.count("switch (") == 2
+    monkeypatch.setattr(lifter, "_JT_BASE_FROM_TABLE_REG", False)
+    assert _lift(target, index, "jt_hoisted").cpp_code != fixed  # "most recent rip-lea" picks the wrong table
+    assert not _verify(target, index, "jt_hoisted").verified
+
+
+def test_dynamic_alloca_takes_its_frame_from_native_alloca(target, index):
+    """A function that sets `rsp` from a register must not keep its simulated stack in a fixed array."""
+    cpp = _lift(target, index, "vla_sum").cpp_code
+    assert "__builtin_alloca_with_align" in cpp
+    assert "alloca > zone" in cpp  # every dynamic rsp write is range-checked
+    assert "__builtin_alloca_with_align" not in _lift(target, index, "add_mix").cpp_code
+
+
+def test_audit_flags_cfg_hazards_and_stale_bodies(target, index, monkeypatch):
+    """audit_lifter finds the hazards from the binary alone and spots bodies an older lifter produced."""
+    from sysvmatch import lifter
+    from sysvmatch.audit_lifter import audit_function, check_body, iter_shard_bodies
+
+    rows, _ = index
+
+    def facts(name):
+        va, r = _by_name(rows, name)
+        return audit_function(va, target.read(va, r[1]), target.elf_bytes)
+
+    f_tail, f_hoist, f_vla, f_plain = facts("jt_tail"), facts("jt_hoisted"), facts("vla_sum"), facts("add_mix")
+    assert f_tail["dataflow_dependent_switch"] and not f_tail["base_register_dependent_table"]
+    assert f_hoist["base_register_dependent_table"] and len(f_hoist["switch_tables"]) == 2
+    assert f_vla["dynamic_rsp"] and not f_plain["dynamic_rsp"]
+    assert not any(f_plain[k] for k in ("dataflow_dependent_switch", "base_register_dependent_table",
+                                        "unresolved_computed_jmp", "switch_tables"))
+
+    good_tail, good_hoist, good_vla = (_lift(target, index, n).cpp_code for n in ("jt_tail", "jt_hoisted", "vla_sum"))
+    assert check_body(f_tail, good_tail) == check_body(f_hoist, good_hoist) == check_body(f_vla, good_vla) == []
+    assert check_body(f_vla, good_vla.replace("__builtin_alloca_with_align", "fixed_stk")) == ["stale_fixed_stack"]
+    va_tail, _r = _by_name(rows, "jt_tail")
+    assert [va for va, _body in iter_shard_bodies(good_tail)] == [va_tail]
+
+    monkeypatch.setattr(lifter, "_JT_REQUIRE_TABLE_DATAFLOW", False)
+    assert check_body(f_tail, _lift(target, index, "jt_tail").cpp_code) == ["stale_switch_targets"]
+    monkeypatch.setattr(lifter, "_JT_REQUIRE_TABLE_DATAFLOW", True)
+    monkeypatch.setattr(lifter, "_JT_BASE_FROM_TABLE_REG", False)
+    assert check_body(f_hoist, _lift(target, index, "jt_hoisted").cpp_code) == ["stale_switch_targets"]
+
+
+def test_audit_cli_reports_stale_shard(target, index, tmp_path, monkeypatch):
+    """End to end: a shard written by the pre-fix lifter is reported and listed for re-lifting."""
+    import os
+
+    from sysvmatch import build_corpus, lifter
+
+    monkeypatch.setattr(lifter, "_JT_REQUIRE_TABLE_DATAFLOW", False)
+    stale = _lift(target, index, "jt_tail").cpp_code
+    monkeypatch.setattr(lifter, "_JT_REQUIRE_TABLE_DATAFLOW", True)
+    stage = build_corpus.shards_root() / "audit_stage"
+    stage.mkdir(parents=True, exist_ok=True)
+    (stage / "shard_0000.cpp").write_text(stale + "\n" + _lift(target, index, "vla_sum").cpp_code, encoding="utf-8")
+    va_file, report = tmp_path / "stale.txt", tmp_path / "audit.json"
+    env = dict(os.environ, SYSVMATCH_TARGET=str(target.source), PYTHONPATH=str(KIT_ROOT))
+    try:
+        res = subprocess.run(
+            [sys.executable, "-m", "sysvmatch.audit_lifter", "--shards", "--workers", "2",
+             "--emit-va-file", str(va_file), "--out", str(report)],
+            env=env, capture_output=True, text=True,
+        )
+    finally:
+        shutil.rmtree(stage)
+    assert res.returncode == 1, res.stdout + res.stderr
+    rows, _ = index
+    va_tail, _r = _by_name(rows, "jt_tail")
+    assert va_file.read_text().split() == [f"{va_tail:08x}"]
+    doc = json.loads(report.read_text())
+    assert doc["bodies_checked"] == 2 and doc["stale_bodies"] == 1
+    assert doc["counts"]["dynamic_rsp"] == 1 and doc["counts"]["stale_fixed_stack"] == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["add_mix", "clamp_i", "popcount_loop", "dispatch", "caller", "lerp", "jt_tail", "jt_hoisted", "vla_sum"],
+)
+def test_differential_verification(target, index, name):
+    out = _verify(target, index, name)
     assert out.lifted and out.compiled, out.reason
     assert out.verified, f"{name}: {out.reason} (tier={out.tier}, kill={out.kill_rate:.2f}, cases={out.cases_run})"
     assert out.tier in ("smt_bin_equiv", "diff_sysv", "diff_sysv_linked")

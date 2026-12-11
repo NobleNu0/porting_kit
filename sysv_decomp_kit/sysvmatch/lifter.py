@@ -302,6 +302,51 @@ def _prescan_inline_tables(code: bytes, va: int) -> list[int]:
     return sorted(candidates)
 
 
+# A PIC switch dispatch always ends `movsxd r, [base + idx*4]; add r, base; jmp r`. Block history is
+# inherited across CFG edges, so an unrelated `lea [rip+table]` can still be in view at a later indirect
+# `jmp` (for example a virtual tail call `mov rax, [rax+0xb0]; ...; jmp rax` inside a switch arm). Without
+# this check that tail call is lifted as a second `switch` over the first table's targets, and it traps
+# on every real function pointer.
+_JT_REQUIRE_TABLE_DATAFLOW = True
+# The table base is the `lea [rip+T]` into the register the `movsxd` indexes. Compilers hoist several
+# table bases at once (`lea rcx,T3; lea rdx,T2; lea rsi,T1`), so "most recent rip-lea" picks T1 for all
+# three switches, and the second and third trap on every real entry.
+_JT_BASE_FROM_TABLE_REG = True
+_JT_ARITH_WRITERS = frozenset({"add", "movsxd", "lea"})
+# Per-frame zone for guest dynamic alloca (see `dyn_rsp` in lift_function). The native thread that runs
+# lifted code needs a stack large enough for nested zones (reserve at least 8 MiB).
+_ALLOCA_ZONE = 256 * 1024
+_ALLOCA_GUARD = 4096
+
+
+def _has_dynamic_rsp(insns: list[CsInsn]) -> bool:
+    """True when the function sets `rsp` from a register other than `rbp` (dynamic alloca / VLA)."""
+    return any(
+        i.mnemonic == "mov" and len(i.operands) == 2 and i.operands[0].type == X86_OP_REG
+        and i.operands[0].reg == X86_REG_RSP and i.operands[1].type == X86_OP_REG and i.operands[1].reg != X86_REG_RBP
+        for i in insns
+    )
+
+
+def _jmp_reg_from_table_arith(jmp_insn: CsInsn, history: list[CsInsn]) -> bool:
+    """True when the last write to the `jmp` register is table arithmetic (`add`/`movsxd`/`lea`)."""
+    ops = jmp_insn.operands
+    if not ops or ops[0].type != X86_OP_REG:
+        return False
+    jrn = jmp_insn.reg_name(ops[0].reg)
+    if jrn not in _GPR_CANON:
+        return False
+    jg = _GPR_CANON[jrn][0]
+    for pi in reversed(history):
+        try:
+            _rd, wr = pi.regs_access()
+        except Exception:
+            return False
+        if any(_GPR_CANON.get(pi.reg_name(r), ("",))[0] == jg for r in wr):
+            return pi.mnemonic in _JT_ARITH_WRITERS
+    return False
+
+
 def _try_resolve_table_at_jmp(
     jmp_insn: CsInsn,
     history: list[CsInsn],
@@ -318,24 +363,55 @@ def _try_resolve_table_at_jmp(
         return None
     if not history:
         return None
+    if _JT_REQUIRE_TABLE_DATAFLOW and not _jmp_reg_from_table_arith(jmp_insn, history):
+        return None
 
     base_va: int | None = None
     bound: int | None = None
     bound_cond: str | None = None
     tbl_reg: str | None = None
 
-    for pi in reversed(history[-8:]):
+    tbl_pos: int | None = None
+    for pk in range(len(history) - 1, max(-1, len(history) - 9), -1):
+        pi = history[pk]
         if pi.mnemonic == "movsxd" and len(pi.operands) == 2 and pi.operands[1].type == X86_OP_MEM:
             mb = pi.operands[1].mem.base
             if mb != X86_REG_INVALID and pi.reg_name(mb) in _GPR_CANON:
                 tbl_reg = _GPR_CANON[pi.reg_name(mb)][0]
+                tbl_pos = pk
                 break
 
+    if _JT_BASE_FROM_TABLE_REG and tbl_reg is not None and tbl_pos is not None:
+        # Exact: follow the indexed register back through 64-bit register copies to its rip-lea.
+        cur = tbl_reg
+        for pk in range(tbl_pos - 1, -1, -1):
+            pi = history[pk]
+            try:
+                _rd, wr = pi.regs_access()
+            except Exception:
+                break
+            if not any(_GPR_CANON.get(pi.reg_name(r), ("",))[0] == cur for r in wr):
+                continue
+            ops2 = pi.operands
+            if pi.mnemonic == "lea" and len(ops2) == 2 and ops2[1].type == X86_OP_MEM and ops2[1].mem.base == X86_REG_RIP:
+                cand = pi.address + pi.size + ops2[1].mem.disp
+                if _is_table_base(cand, va, func_end):
+                    base_va = cand
+                break
+            if (pi.mnemonic == "mov" and len(ops2) == 2 and ops2[0].type == X86_OP_REG and ops2[1].type == X86_OP_REG
+                    and _GPR_CANON.get(pi.reg_name(ops2[0].reg), ("", 0))[1] == 8
+                    and pi.reg_name(ops2[1].reg) in _GPR_CANON):
+                cur = _GPR_CANON[pi.reg_name(ops2[1].reg)][0]
+                continue
+            break
+
+    # tbl_reg known: only its own lea (above) or its propagated value in all_leas (below) may be the base.
+    want_reg = tbl_reg if _JT_BASE_FROM_TABLE_REG else None
     for k in range(len(history) - 1, -1, -1):
         pi = history[k]
         if base_va is None and pi.mnemonic == "lea" and len(pi.operands) == 2 and pi.operands[1].type == X86_OP_MEM:
             mem = pi.operands[1].mem
-            if mem.base == X86_REG_RIP:
+            if mem.base == X86_REG_RIP and want_reg is None:
                 cand = pi.address + pi.size + mem.disp
                 if _is_table_base(cand, va, func_end):
                     base_va = cand
@@ -1143,6 +1219,12 @@ def lift_function(
     extra_stk_pad = (n_stk - 4) * 16 if n_stk > 4 else 0
     frame_cap = ((max_frame_depth + 320 + extra_stk_pad) + 31) & ~31
     entry_rsp_off = frame_cap - (128 + extra_stk_pad)
+    # Guest dynamic alloca (`mov rsp, reg`) moves the simulated rsp below `stk[0]`. A fixed `stk[]` sits
+    # among this function's native frame slots, and the memory below it is where the next native call
+    # puts its frame, so an alloca buffer handed to a callee overlaps that callee's own return address.
+    # Such functions take the simulated frame plus an alloca zone from native `__builtin_alloca`, which
+    # sits below every native frame slot.
+    dyn_rsp = _has_dynamic_rsp(insns)
 
     unsupported: list[str] = []
     body_lines: list[str] = []
@@ -1546,6 +1628,8 @@ def lift_function(
             if mn in ("mov", "movabs", "movnti"):
                 val_e, sz = read_op_u(insn, ops[1], ops[0].size)
                 emit(write_op_u(insn, ops[0], val_e, sz))
+                if dyn_rsp and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_RSP:
+                    emit(f"if (rsp < reinterpret_cast<uint64_t>(stk_zone) + {_ALLOCA_GUARD}ULL) __builtin_trap(); // alloca > zone")
                 continue
             if mn == "movzx":
                 val_e, _ = read_op_u(insn, ops[1], ops[1].size)
@@ -2926,7 +3010,11 @@ def lift_function(
         f"    {stk_param_list},",
         "    __m128 a_xmm0, __m128 a_xmm1, __m128 a_xmm2, __m128 a_xmm3,",
         "    __m128 a_xmm4, __m128 a_xmm5, __m128 a_xmm6, __m128 a_xmm7) {",
-        f"    alignas(32) uint8_t stk[{frame_cap}]{{}};",
+        *((
+            f"    uint8_t* const stk_zone = static_cast<uint8_t*>(__builtin_alloca_with_align({_ALLOCA_ZONE + frame_cap}ULL, 256));",
+            f"    uint8_t* const stk = stk_zone + {_ALLOCA_ZONE}ULL;",
+            f"    __builtin_memset(stk, 0, {frame_cap}ULL);",
+        ) if dyn_rsp else (f"    alignas(32) uint8_t stk[{frame_cap}]{{}};",)),
         "    uint64_t rax = 0;",
         "    uint64_t rbx = 0, rbp = 0;",
         f"    uint64_t rsp = reinterpret_cast<uint64_t>(&stk[{entry_rsp_off}]);",

@@ -81,7 +81,51 @@ build.
   debug break `int 0x41` as a no-op, pins MXCSR, and checks callee-saved register sentinels after every
   call.
 
-## 4. Tooling pitfalls
+## 4. Bugs that only a standalone boot found
+
+Four bugs survived differential verification and the mutation gate, including in functions marked
+verified. The first run with no original code mapped found all of them within minutes. Verification
+proves the paths its cases drive; these bugs sat on paths no case reached, or in the seams between
+functions that were verified one at a time.
+
+- **An indirect tail call lifted as a second `switch`.** Block history is inherited across CFG edges, so
+  the `lea [rip+table]` of an earlier switch is still in view at a later `jmp reg`. A virtual tail call
+  in a switch arm (`mov rax, [rax+N]; jmp rax`) was resolved against that table and trapped on every real
+  function pointer. The lifter now treats `jmp reg` as a table dispatch only when the last write to the
+  register is table arithmetic (`movsxd` then `add`).
+- **The wrong table base.** Compilers hoist several table bases at once
+  (`lea rcx,T3; lea rdx,T2; lea rsi,T1`). Taking the most recent rip-relative `lea` as the base gave
+  every switch in the function the last table. The base is now the `lea` into the register that the
+  `movsxd` indexes, followed back through register copies. Some tables that used to fail validation, and
+  were lifted as tail calls into the middle of their own function, now resolve.
+- **Dynamic `alloca` under a fixed simulated stack.** The lifter keeps the guest stack in a local
+  `stk[]` array. A function that sets `rsp` from a register (alloca, VLAs) moves the simulated `rsp`
+  below that array, into memory the next native call uses for its own frame. A buffer handed to a callee
+  then overlapped the callee's return address. Such functions now take their frame plus a 256 KiB zone
+  from `__builtin_alloca_with_align`, which sits below every native frame slot, and trap if the guest
+  asks for more. Give threads that run lifted code a large native stack.
+- **Stack-arity mismatch between lift waves.** A caller lifted before its callee's ABI was known passes
+  the default four stack arguments. If the callee's body reads more, the extra slots are whatever the
+  caller's native frame held. Each function verified on its own, because the mock callee never read
+  them. `build_corpus --complete` now widens declarations and call sites to the definition's arity
+  (`reconcile_call_arity`); the missing arguments are read from the caller's simulated outgoing area,
+  where the guest caller stored them. The report counts `arity_widened_call_sites` and
+  `arity_skipped_call_sites`. Zero widened sites means the shards already agree.
+
+What follows from this:
+
+- **Audit the CFG from the binary, not only by execution.** `audit_lifter` lists, per function, indirect
+  jumps whose table resolution depends on either rule above, dynamic `rsp` writes, and computed jumps that
+  did not resolve. With `--shards` it compares every existing body with what the lifter produces now
+  and writes the stale VAs for a re-lift. Run it after every lifter change.
+- **Fix forward with override shards.** A re-lifted body goes in `shards/complete_overrides/`, which
+  has the highest priority in a `--complete` build; the stale body is removed during de-obfuscation.
+  The verified tiers stay untouched until the new body has been verified in its own right.
+- **Regression tests must drive the bad path.** `tests/test_end_to_end.py` hand-writes the three control
+  flow shapes in assembly, checks that the fixed lifter verifies them, and checks that the old behaviour
+  fails verification.
+
+## 5. Tooling pitfalls
 
 - **Python ≥ 3.14 forkserver.** On Linux, `ProcessPoolExecutor` now uses `forkserver` by default, so
   workers no longer inherit module globals set in `main()`. Pass state through `initializer`/`initargs`

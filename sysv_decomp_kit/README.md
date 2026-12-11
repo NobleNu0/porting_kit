@@ -19,10 +19,11 @@ that runs the recompiled corpus with **no original machine code mapped**.
 | Prove | `smt_prover` | Binary-vs-binary Z3 equivalence for small acyclic pure leaves (`smt_bin_equiv`). |
 | Execute | `sandbox/` + `sandbox_client` | Single-address-space Linux oracle: original image and candidate object share memory, TLS (`ARCH_SET_FS`), MXCSR, callee-saved sentinels, 256 mock call slots, dirty-page write tracking. |
 | Seed | `seeding` | Concolic-style case synthesis: pointer-graph nodes, vtable seeding from relocations, writable `.data`/`.bss` globals, static-init guard seeding, fault-driven case repair. |
-| Verify | `verify`, `batch_runner` | Differential execution (`diff_sysv`, linked `diff_sysv_linked`), coverage-guided case growth, mutation gate (`min_kill >= 0.85`), JSON report -> `ledger`. |
+| Verify | `verify`, `batch_runner` | Differential execution (`diff_sysv`), coverage-guided case growth, mutation gate (`min_kill >= 0.85`), JSON report -> `ledger`. |
 | Clean up | `deobfuscate`, `dedup_shards`, `collapse_pic_dups`, `recover_ctors`, `abi_index` | Equivalence-checked de-obfuscation, shard shadowing, byte-identical PIC function aliasing, `.ctors` boundary recovery, whole-binary ABI signature inference. |
 | Complete | `lift_complete` | Lifts and `-Werror`-compiles every function that still has no C++ body (tier `lifted_unverified`, no ledger writes). |
-| Fuse | `build_corpus` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). `--complete` builds the standalone corpus. |
+| Audit | `audit_lifter` | Binary-only CFG audit: jump-table resolution that depends on register dataflow or on the table-base register, dynamic `rsp`, unresolved computed jumps. `--shards` reports stale bodies and writes their VAs for a re-lift. |
+| Fuse | `build_corpus` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). `--complete` builds the standalone corpus: override shards (`shards/complete_overrides/`) supersede stale bodies, and call sites are widened to each callee's stack arity. |
 | Standalone | `extract_guest_data`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle (rodata, RW, jump-table slices, relocations, TLS GOT, ctor anchors) + header-only loader that maps it with zero executable guest pages. |
 
 Verification tiers and gates follow [decomp_kit/docs/METHODOLOGY.md](../decomp_kit/docs/METHODOLOGY.md);
@@ -34,7 +35,7 @@ SysV-specific differences and lessons from running this at scale are in
 ```bash
 python3 -m pip install -r sysv_decomp_kit/requirements.txt   # capstone, z3-solver, pytest
 cd sysv_decomp_kit
-python3 -m pytest -q tests/test_end_to_end.py                 # builds a synthetic ELF, indexes, lifts, verifies
+python3 -m pytest -q tests                                    # builds a synthetic ELF, indexes, lifts, verifies
 ```
 
 On a real target:
@@ -46,6 +47,8 @@ python3 -m sysvmatch.indexer
 python3 -m sysvmatch.abi_index                                # optional: ABI signatures for better prototypes
 python3 -m sysvmatch.batch_runner --where "dag_depth = 0 AND size <= 512" --suite leaves --out-dir shards/leaves
 python3 -m sysvmatch.lift_complete --va-file remaining.txt --out-dir "$WORK/shards/complete_unverified"
+python3 -m sysvmatch.audit_lifter --shards --emit-va-file stale.txt   # after any lifter change; exit 1 = stale bodies
+python3 -m sysvmatch.lift_complete --va-file stale.txt --out-dir "$WORK/shards/complete_overrides"
 SYSVMATCH_WIN_CLANGXX=clang++ python3 -m sysvmatch.build_corpus --complete --static-lib --thinlto
 python3 -m sysvmatch.extract_guest_data
 ```
