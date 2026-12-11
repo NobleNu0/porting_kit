@@ -1,0 +1,72 @@
+# sysv_decomp_kit (`sysvmatch`)
+
+SysV-AMD64 ELF counterpart of [`decomp_kit`](../decomp_kit/README.md) (`x64match`, Win64 PE). It targets
+PS4-style executables (ELF64, System V AMD64 ABI, `PT_SCE_DYNLIBDATA` relocations) as well as ordinary
+Linux ELF shared objects, and carries the pipeline all the way from function discovery to a native host
+that runs the recompiled corpus with **no original machine code mapped**.
+
+> **Target independence:** no binary, hash, offset or data from any commercial executable is included.
+> Every target-specific number (segment layout, PLT table, hook RVAs, `.ctors` anchors, ...) is read from
+> your own `target.json` ([`target.example.json`](target.example.json), schema in
+> [`sysvmatch/target.py`](sysvmatch/target.py)).
+
+## Pipeline
+
+| Stage | Module | What it does |
+|---|---|---|
+| Index | `indexer` | FDEs from `.eh_frame_hdr` (works on stripped release builds), `.symtab`, optional CSV; direct-call graph, Tarjan SCCs + DAG depth, PLT call counts, candidate vtables, empty verification ledger. |
+| Lift | `lifter` | CFG -> freestanding C++20 (`svm_runtime.hpp`): SSE/AVX1/YMM, BMI1, jump tables, `xmm`/`xmm2`/`i128` return kinds, canary elision, `returns_twice` callees, ABI-signature-driven call prototypes. |
+| Prove | `smt_prover` | Binary-vs-binary Z3 equivalence for small acyclic pure leaves (`smt_bin_equiv`). |
+| Execute | `sandbox/` + `sandbox_client` | Single-address-space Linux oracle: original image and candidate object share memory, TLS (`ARCH_SET_FS`), MXCSR, callee-saved sentinels, 256 mock call slots, dirty-page write tracking. |
+| Seed | `seeding` | Concolic-style case synthesis: pointer-graph nodes, vtable seeding from relocations, writable `.data`/`.bss` globals, static-init guard seeding, fault-driven case repair. |
+| Verify | `verify`, `batch_runner` | Differential execution (`diff_sysv`, linked `diff_sysv_linked`), coverage-guided case growth, mutation gate (`min_kill >= 0.85`), JSON report -> `ledger`. |
+| Clean up | `deobfuscate`, `dedup_shards`, `collapse_pic_dups`, `recover_ctors`, `abi_index` | Equivalence-checked de-obfuscation, shard shadowing, byte-identical PIC function aliasing, `.ctors` boundary recovery, whole-binary ABI signature inference. |
+| Complete | `lift_complete` | Lifts and `-Werror`-compiles every function that still has no C++ body (tier `lifted_unverified`, no ledger writes). |
+| Fuse | `build_corpus` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). `--complete` builds the standalone corpus. |
+| Standalone | `extract_guest_data`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle (rodata, RW, jump-table slices, relocations, TLS GOT, ctor anchors) + header-only loader that maps it with zero executable guest pages. |
+
+Verification tiers and gates follow [decomp_kit/docs/METHODOLOGY.md](../decomp_kit/docs/METHODOLOGY.md);
+SysV-specific differences and lessons from running this at scale are in
+[docs/FINDINGS.md](docs/FINDINGS.md). The bundle format is in [docs/FORMATS.md](docs/FORMATS.md).
+
+## Quick start (Linux / WSL, x86-64)
+
+```bash
+python3 -m pip install -r sysv_decomp_kit/requirements.txt   # capstone, z3-solver, pytest
+cd sysv_decomp_kit
+python3 -m pytest -q tests/test_end_to_end.py                 # builds a synthetic ELF, indexes, lifts, verifies
+```
+
+On a real target:
+
+```bash
+cp target.example.json /path/to/project/target.json            # edit paths + layout
+export SYSVMATCH_TARGET=/path/to/project/target.json
+python3 -m sysvmatch.indexer
+python3 -m sysvmatch.abi_index                                # optional: ABI signatures for better prototypes
+python3 -m sysvmatch.batch_runner --where "dag_depth = 0 AND size <= 512" --suite leaves --out-dir shards/leaves
+python3 -m sysvmatch.lift_complete --va-file remaining.txt --out-dir "$WORK/shards/complete_unverified"
+SYSVMATCH_WIN_CLANGXX=clang++ python3 -m sysvmatch.build_corpus --complete --static-lib --thinlto
+python3 -m sysvmatch.extract_guest_data
+```
+
+`build_corpus` drives a COFF-targeting clang (`$SYSVMATCH_WIN_CLANGXX`, e.g. LLVM for Windows from WSL)
+and passes every path relative to the target `work_dir`. Set `SIMDE_INCLUDE` for ARM64 hosts (the runtime
+maps x86 intrinsics through [SIMDe](https://github.com/simd-everywhere/simde), MIT, not vendored here).
+
+## Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `SYSVMATCH_TARGET` | Path of `target.json`; inherited by worker processes (forkserver/spawn safe). |
+| `SYSVMATCH_CACHE` | Cache dir for the runtime PCH (default `sysvmatch/.cache`). |
+| `SYSVMATCH_GUEST_MARCH` | `-march` for sandbox candidate objects (default `btver2`, PS4 Jaguar). |
+| `SYSVMATCH_WIN_CLANGXX`, `SYSVMATCH_WIN_LLVM_LIB` | Windows toolchain for `build_corpus`. |
+| `SIMDE_INCLUDE` | Directory containing `simde/` for ARM64 builds. |
+| `CXX` | Compiler for the sandbox server (default `clang++`). |
+
+## Identifiers
+
+Generated code uses `svm_va_XXXXXXXX` (lifted body of the function at RVA X), `__svm_va_X` (call bridge),
+`svm_fp_X` (native address of function X, standalone builds) and the `svm::` runtime namespace ("binary
+bridge"). They are stable ABI between shards, the corpus build and the host.

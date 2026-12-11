@@ -31,3 +31,8 @@ __pycache__/
 Thumbs.db
 target.json
 port_target.json
+
+# sysv_decomp_kit caches & per-target work trees
+sysv_decomp_kit/sysvmatch/.cache/
+work/
+*.pch

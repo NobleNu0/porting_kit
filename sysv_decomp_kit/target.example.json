@@ -1,0 +1,41 @@
+{
+  "elf_path": "input/target.elf",
+  "db_path": "work/index.sqlite",
+  "work_dir": "work",
+  "image_base": "0x100000000",
+
+  "layout": {
+    "code_end": "0x00000000",
+    "rodata": ["0x00000000", "0x00000000"],
+    "rw_segment": ["0x00000000", "0x00000000", "0x00000000"],
+    "writable_seed_ranges": [["0x00000000", "0x00000000"]],
+    "relro_seed_range": ["0x00000000", "0x00000000"],
+    "min_code_ptr": "0x400"
+  },
+
+  "stack_chk_fail_va": "0x00000000",
+  "cxa_guard_acquire_va": "0x00000000",
+  "returns_twice_vas": [],
+  "noreturn_vas": [],
+
+  "plt_csv": "input/plt_imports.csv",
+  "nids_path": "input/nids_resolved.json",
+  "abi_signatures": "work/abi_signatures.json",
+  "recovered_symbols": "input/recovered_symbols.json",
+  "ctors_csv": "input/ctors.csv",
+
+  "subsystems": [],
+  "shard_priority": [],
+  "native_hook_rvas": [],
+  "runtime_hook_vas": [],
+
+  "standalone": {
+    "ctors_end_va": "0x00000000",
+    "ctors_sentinel_va": "0x00000000",
+    "dtors_list_va": "0x00000000",
+    "fini_flag_va": "0x00000000",
+    "main_rva": "0x00000000",
+    "tls_got_slots": [],
+    "r64_symbols": []
+  }
+}
