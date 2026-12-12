@@ -20,12 +20,12 @@ that runs the recompiled corpus with **no original machine code mapped**.
 | Execute | `sandbox/` + `sandbox_client` | Single-address-space Linux oracle: original image and candidate object share memory, TLS (`ARCH_SET_FS`), MXCSR, callee-saved sentinels, 256 mock call slots, dirty-page write tracking. |
 | Seed | `seeding` | Concolic-style case synthesis: pointer-graph nodes, vtable seeding from relocations, writable `.data`/`.bss` globals, static-init guard seeding, fault-driven case repair. |
 | Verify | `verify`, `batch_runner` | Differential execution (`diff_sysv`), coverage-guided case growth, mutation gate (`min_kill >= 0.85`), JSON report -> `ledger` (body kind, evidence, reference, rewrite group per function). `progress` prints the body-kind by evidence matrix. |
-| Clean up | `deobfuscate`, `dedup_shards`, `collapse_pic_dups`, `recover_ctors`, `abi_index` | Equivalence-checked de-obfuscation, shard shadowing, byte-identical PIC function aliasing, `.ctors` boundary recovery, whole-binary ABI signature inference. |
+| Clean up | `deobfuscate`, `deobf_gate`, `dedup_shards`, `collapse_pic_dups`, `recover_ctors`, `abi_index`, `abi_check` | De-obfuscation as named, versioned passes, each body checked as it ships (identical object code, or differential execution); a failing body keeps only the passes that still pass, or ships raw. Shard shadowing, byte-identical PIC function aliasing, `.ctors` boundary recovery, one return kind per function from the whole binary, and the return-kind risk ledger. |
 | Complete | `lift_complete` | Lifts and `-Werror`-compiles every function that still has no C++ body (tier `lifted_unverified`, no ledger writes). |
 | Audit | `audit_lifter` | Binary-only CFG audit: jump-table resolution that depends on register dataflow or on the table-base register, dynamic `rsp`, unresolved computed jumps. `--shards` reports stale bodies and writes their VAs for a re-lift. |
-| Fuse | `build_corpus`, `overrides` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). Re-lifts and rewrites listed in `shards/overrides/overrides.json` replace stale bodies (hybrid builds admit only proven ones). `--complete` builds the standalone corpus and widens call sites to each callee's stack arity. Lifted code names its faults (`SVM_LIFT_FAULT`). |
+| Fuse | `build_corpus`, `overrides` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). Re-lifts and rewrites listed in `shards/overrides/overrides.json` replace stale bodies (hybrid builds admit only proven ones). `--complete` builds the standalone corpus and widens call sites to each callee's stack arity. `--deobf-verify {obj,diff,none}` checks every de-obfuscated body (default `obj`); `--strict-deobf` and `--strict-abi` fail on an unproven body or a non-empty ABI risk ledger. Lifted code names its faults (`SVM_LIFT_FAULT`). |
 | Standalone | `extract_guest_data`, `guest_bundle`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle + header-only loader that maps it with zero executable guest pages, and a fault reporter for Linux and Windows. Version 1 (`extract_guest_data`) is PS4-shaped; version 2 (`guest_bundle`) takes any SysV ELF: data regions, RELATIVE relocations, imports by name, init/fini arrays. |
-| Fuse (Linux) | `fuse`, `runtime/include/svm_standalone_linux.hpp` | The corpus as native ELF objects for the machine it runs on, in stages with a manifest (unchanged objects are not rebuilt): dispatch table, native code pointers, PLT trampolines through the GOT, named stubs for missing functions, `--defsym` direct calls. The header maps a version 2 bundle and runs it. |
+| Fuse (Linux) | `fuse`, `runtime/include/svm_standalone_linux.hpp` | The corpus as native ELF objects for the machine it runs on, in stages with a manifest (unchanged objects are not rebuilt): dispatch table, native code pointers, PLT trampolines through the GOT, named stubs for missing functions, `--defsym` direct calls. `--deobfuscate {off,obj,diff}` de-obfuscates with the same per-body check; `--strict-deobf`, `--strict-abi`. The header maps a version 2 bundle and runs it. |
 | Rewrite | `overrides`, `runtime/include/svm_rewrite.hpp`, `parity`, `link_verify`, `mutate` | Hand-written C++ with natural signatures replaces one function or a group (boundary functions keep their address; absorbed helpers leave the corpus, and the build fails if anything outside still reaches one). `SVM_REWRITE(VA, fn)` generates the lifted-signature adapter. `parity` checks each boundary function against the original bytes, with source mutants for the gate, and commits `evidence=parity`. `link_verify` runs a lifted body with its lifted callees (`diff_sysv_linked`). |
 | Observe | `coverage`, `symbolize` | `build_corpus --coverage` records which guest functions a run executed; `coverage merge` combines runs and `batch_runner`/`lift_complete --coverage` work on executed functions first. `symbolize` maps fault logs to guest functions, shards and ledger entries. |
 
@@ -48,7 +48,7 @@ On a real target:
 cp target.example.json /path/to/project/target.json            # edit paths + layout
 export SYSVMATCH_TARGET=/path/to/project/target.json
 python3 -m sysvmatch.indexer
-python3 -m sysvmatch.abi_index                                # optional: ABI signatures for better prototypes
+python3 -m sysvmatch.abi_index                                # one return kind per function; lift after this
 python3 -m sysvmatch.batch_runner --where "dag_depth = 0 AND size <= 512" --suite leaves --out-dir shards/leaves
 python3 -m sysvmatch.lift_complete --va-file remaining.txt --out-dir "$WORK/shards/complete_unverified"
 python3 -m sysvmatch.audit_lifter --shards --emit-va-file stale.txt   # after any lifter change; exit 1 = stale bodies
@@ -60,7 +60,7 @@ python3 -m sysvmatch.extract_guest_data
 A standard ELF (a shared library or PIE) can also run as a native Linux host. Lift every function, then fuse:
 
 ```bash
-python3 -m sysvmatch.fuse --complete [--coverage]               # $WORK/build_host/obj/*.o + link_args.rsp
+python3 -m sysvmatch.fuse --complete [--coverage] [--deobfuscate obj] [--strict-abi]   # $WORK/build_host/obj/*.o + link_args.rsp
 python3 -m sysvmatch.guest_bundle --complete                    # $WORK/build_host/svm_guest_data.bin
 clang++ main.cpp $WORK/build_host/obj/*.o @$WORK/build_host/link_args.rsp -ldl -o host
 ```

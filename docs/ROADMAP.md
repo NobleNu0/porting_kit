@@ -236,6 +236,13 @@ Its equivalence check has four gaps:
 - The build report gets `deobf_fail` and `deobf_unproven` counts. A strict flag fails the build when
   either is non-zero.
 
+**Status: done** (`sysvmatch.deobf_gate`; `build_corpus --deobf-verify`, `fuse --deobfuscate`). The unit checked
+is one function: the shard's prologue, declarations of its other functions, and the body, taken after stripping,
+arity reconciliation, de-obfuscation and direct-callee fusion (now applied per function). Its text is what is
+compiled: a final pass re-checks until the shipped unit equals the checked one. Results are cached in
+`deobf_verdicts.json`. Two transforms run outside the check: the `--complete` code-pointer token rewrite, which
+is the same for the raw and the de-obfuscated body, and files with rewrite adapters, which ship raw.
+
 ### 2.2 A cheap proof tier (S)
 
 Most passes are syntactic: dead flag removal, label and `goto` cleanup, redundant casts. For these,
@@ -244,12 +251,24 @@ after normalizing relocations. Identical code needs no test cases (`evidence = o
 remaining functions go to the binary-vs-binary SMT prover, which already exists, and then to differential
 execution.
 
+**Status: done for `obj_identical` and differential execution.** The fingerprint covers allocated sections and
+relocations (`__svm_va_X` and `svm_va_X` are the same target) and defined symbols. Tier `obj` accepts only
+identical code; tier `diff` falls back to `verify_single_function`. The SMT prover is not wired into the gate:
+it proves a lifted body against the original binary, not two C++ bodies against each other.
+
 ### 2.3 Pass framework (M)
 
 - One class per pass: name, version, `apply`, and the statistics it reports.
 - On a failed function, re-run with one pass disabled at a time to find the pass at fault. Record it and
   quarantine that pass for that function, so one bad rewrite does not cost the function every other pass.
 - Each pass gets a unit test with a body it must change and a body it must leave alone.
+
+**Status: done** (`deobfuscate.PASSES`: name, version, statistics, scope). A pass is a stage of the existing
+pipeline that can be switched off per function, rather than a class with `apply`; the passes stay text passes
+until 2.4. Blame uses greedy forward selection instead of one pass off at a time: some passes legitimately change
+the object code (stack frame elision), so the full set minus one bad pass may still differ under tier `obj`.
+`tests/test_deobf_passes.py` covers every pass; `tests/test_deobf_gate.py` catches a deliberately broken pass in
+both tiers and quarantines only it.
 
 ### 2.4 An intermediate representation (L)
 
@@ -290,8 +309,11 @@ Document the file's schema in `docs/FORMATS.md`. The PE kit gets the MSVC RTTI e
 ### Exit criteria
 
 - In a build of the synthetic corpus, every de-obfuscated body has `obj_identical`, SMT or differential
-  evidence, or was replaced by its raw body. `deobf_unproven` is zero.
-- A deliberately wrong pass is caught, attributed to itself, and quarantined, in a test.
+  evidence, or was replaced by its raw body. `deobf_unproven` is zero. **Met** (`test_fuse_standalone`). On
+  that corpus both tiers report no `fail` or `unproven` function; tier `obj` quarantines stack frame elision in
+  most functions (it changes the code), tier `diff` keeps it in all but one.
+- A deliberately wrong pass is caught, attributed to itself, and quarantined, in a test. **Met**
+  (`test_deobf_gate`).
 - A synthetic C++ ELF with RTTI gets its class and method names recovered.
 
 ---
@@ -326,6 +348,13 @@ class in the `--complete` risk ledger.
 - Callers that read `rdx` or `xmm1` after a call get the two-register return form through liveness.
 - The PIC-duplicate parser accepts bodies with any return type.
 - `build_corpus --strict-abi` fails when the risk ledger is not empty.
+
+**Status: done** (`sysvmatch.abi_index`, `sysvmatch.abi_check`). With an index, the lifter takes every kind from
+it, including when a call site reads the result differently; without one it keeps its per-site reading. The kind
+comes from the function's own returns (a `pop` that restores a prologue `push` is not a result), what callers
+read after the call (`rdx` or `xmm1` gives the two-register forms), and, for a function that tail-calls or
+returns a call's result, the callee's kind. `fuse` keeps the same ledger in its manifest (`abi_risks`) and takes
+`--strict-abi` too. `tests/test_abi_kinds.py` covers every kind with direct, tail and partial-read callers.
 
 ### 3.3 Faults that name themselves (S)
 
@@ -400,7 +429,8 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 ### Exit criteria
 
 - CI builds and runs a standalone corpus, including a C++ exception test.
-- The ABI risk ledger is empty for the synthetic corpus, and `--strict-abi` is on in CI.
+- The ABI risk ledger is empty for the synthetic corpus, and `--strict-abi` is on in CI. **Met**
+  (`test_abi_kinds`, run by the Linux CI job).
 - A forced fault in a test prints its guest VA.
 
 ---

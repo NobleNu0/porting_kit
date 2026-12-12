@@ -32,7 +32,7 @@ DEFAULT_SYS_CFLAGS: tuple[str, ...] = (
     "-Werror",
 )
 
-_SVM_VA_RE = re.compile(r"^__svm_va_([0-9a-fA-F]+)$")
+_SVM_VA_RE = re.compile(r"^(?:__)?svm_va_([0-9a-fA-F]+)$")  # undefined: the function at that VA (bridge or fused name)
 
 # ELF64 constants
 SHT_NULL = 0

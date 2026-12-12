@@ -150,13 +150,13 @@ def corpus(request, tmp_path_factory):
     return t, funcs, work
 
 
-def _build_host(t, work, name, coverage=False):
+def _build_host(t, work, name, coverage=False, deobfuscate="off"):
     from sysvmatch import fuse, guest_bundle
     from sysvmatch import target as T
 
     T.set_target(t)
     out = work / name
-    res = fuse.fuse(complete=True, coverage=coverage, out_dir=out, jobs=4)
+    res = fuse.fuse(complete=True, coverage=coverage, out_dir=out, jobs=4, deobfuscate=deobfuscate)
     bundle = out / "svm_guest_data.bin"
     assert guest_bundle.main(["--complete", "--out", str(bundle), "--report", str(out / "guest_data_v2.json")]) == 0
     main_objs = hb.compile_units(out, {"host_main": HOST_MAIN})
@@ -178,7 +178,18 @@ def _argv(funcs, calls):
     return argv
 
 
+_REFERENCE: dict[tuple, list[str]] = {}
+
+
 def _reference(t, calls):
+    """The original library's answers, as a fresh process sees them (computed once: `bump` keeps state)."""
+    key = (str(t.elf_path), tuple(calls))
+    if key not in _REFERENCE:
+        _REFERENCE[key] = _call_library(t, calls)
+    return _REFERENCE[key]
+
+
+def _call_library(t, calls):
     lib = ctypes.CDLL(str(t.elf_path))
     out = []
     for kind, fn, args in calls:
@@ -237,6 +248,31 @@ def test_fused_host_matches_the_original_library(host):
     remapped, unresolved, exec_maps = (int(x) for x in head.split()[1::2])
     assert remapped >= 4 and unresolved == 0 and exec_maps == 0, head
     assert results == _reference(t, CALLS)
+
+
+def test_deobfuscated_host_matches_the_original_library(corpus):
+    """Each function ships de-obfuscated only when its object code is unchanged by the passes; the rest ship raw."""
+    t, funcs, work = corpus
+    res, exe, bundle = _build_host(t, work, "build_deobf", deobfuscate="obj")
+    d = res.manifest["deobfuscation"]
+    assert d["tier"] == "obj" and d["fail"] == 0 and d["unproven"] == 0 and d["pass"] > 0, d
+    assert set(d["by_evidence"]) == {"obj_identical"}
+    run = subprocess.run([str(exe), str(bundle), *_argv(funcs, CALLS)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.split("\n")[1:-1] == _reference(t, CALLS)
+    # The verdicts are cached: a second build checks nothing again and ships the same text.
+    from sysvmatch import deobf_gate, fuse
+    from sysvmatch import target as T
+
+    calls = []
+    real = deobf_gate.Checker.check
+    deobf_gate.Checker.check = lambda self, *a: calls.append(a) or real(self, *a)
+    try:
+        T.set_target(t)
+        again = fuse.fuse(complete=True, out_dir=res.out_dir, jobs=4, deobfuscate="obj")
+    finally:
+        deobf_gate.Checker.check = real
+    assert calls == [] and again.manifest["rebuilt_objects"] == 0
 
 
 def test_rebuild_reuses_unchanged_objects(corpus, host):

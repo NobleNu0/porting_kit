@@ -1,7 +1,6 @@
 """SysV-AMD64 x86-64 + SSE/AVX1/YMM256/BMI1 CFG-to-C++20 lifter (target addresses come from sysvmatch.target)."""
 from __future__ import annotations
 
-from pathlib import Path
 import json
 import struct
 from collections import deque
@@ -71,25 +70,37 @@ def _is_table_base(cand: int, va: int, func_end: int) -> bool:
     t = try_get_target()
     return bool(t and t.layout and t.layout.in_rodata(cand))
 
-_ABI_SIGS_CACHE: dict[int, dict[str, Any]] | None = None
+_ABI_SIGS_CACHE: tuple[tuple[str, int | None], dict[int, dict[str, Any]], bool] | None = None
+
+
+def _abi_index() -> tuple[dict[int, dict[str, Any]], bool]:
+    """The target's ABI index (sysvmatch.abi_index): (signatures by VA, whether an index exists).
+
+    Keyed by path and modification time, so a process that switches targets or re-runs the index sees the change."""
+    global _ABI_SIGS_CACHE
+    t = try_get_target()
+    p = t.abi_signatures if (t and t.abi_signatures) else None
+    try:
+        key = (str(p), p.stat().st_mtime_ns if p is not None else None)
+    except OSError:
+        key = (str(p), None)
+    if _ABI_SIGS_CACHE is not None and _ABI_SIGS_CACHE[0] == key:
+        return _ABI_SIGS_CACHE[1], _ABI_SIGS_CACHE[2]
+    mp: dict[int, dict[str, Any]] = {}
+    loaded = False
+    if key[1] is not None:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8")).get("sigs", {})
+            mp = {int(k, 16): v for k, v in raw.items()}
+            loaded = True
+        except Exception:
+            mp = {}
+    _ABI_SIGS_CACHE = (key, mp, loaded)
+    return mp, loaded
 
 
 def _load_abi_sigs() -> dict[int, dict[str, Any]]:
-    global _ABI_SIGS_CACHE
-    if _ABI_SIGS_CACHE is not None:
-        return _ABI_SIGS_CACHE
-    t = try_get_target()
-    p = t.abi_signatures if (t and t.abi_signatures) else Path("/nonexistent")
-    mp: dict[int, dict[str, Any]] = {}
-    if p.exists():
-        try:
-            raw = json.loads(p.read_text(encoding="utf-8")).get("sigs", {})
-            for k, v in raw.items():
-                mp[int(k, 16)] = v
-        except Exception:
-            mp = {}
-    _ABI_SIGS_CACHE = mp
-    return mp
+    return _abi_index()[0]
 
 
 def _get_abi_sig(va: int) -> dict[str, Any]:
@@ -97,7 +108,10 @@ def _get_abi_sig(va: int) -> dict[str, Any]:
 
 
 def _abi_ret_kind(va: int, default: str = "i64") -> str:
-    return _get_abi_sig(va).get("r", default)
+    """One return kind per function. With an ABI index, a function it does not list returns in rax (i64) and
+    `default` (a call site's own reading of the result) is ignored; without one, `default` is the best guess."""
+    sigs, loaded = _abi_index()
+    return sigs.get(va, {}).get("r", "i64" if loaded else default)
 
 
 def _abi_n_stk(va: int) -> int:
@@ -1107,7 +1121,9 @@ def lift_function(
                 cur_idx += 1
 
     abi_ret = _abi_ret_kind(va, "i64")
-    if abi_ret in ("i128", "xmm", "xmm2"):
+    if _abi_index()[1]:  # the index decides, so this definition agrees with every caller's declaration
+        ret_kind = abi_ret if abi_ret != "i64" else ("void" if has_unwritten_ret_path else "i64")
+    elif abi_ret in ("i128", "xmm", "xmm2"):
         ret_kind = abi_ret
     elif reads_xmm0_ret and not reads_rax_ret:
         ret_kind = "xmm"

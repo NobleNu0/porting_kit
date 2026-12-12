@@ -9,8 +9,9 @@ and unchanged objects are not rebuilt:
               admitted rewrite groups are excluded, and the build fails if anything outside a group reaches one
   parse       every ``svm_va_X`` definition; the first one of a VA wins
   transform   per file: drop definitions an earlier file already supplied, widen call sites to each callee's
-              stack arity (complete), turn function-address constants into native pointers (guest code is
-              never mapped, so this is always on)
+              stack arity (complete), de-obfuscate (``deobfuscate="obj"`` or ``"diff"``; each changed function
+              ships de-obfuscated only with evidence, sysvmatch.deobf_gate), turn function-address constants
+              into native pointers (guest code is never mapped, so this is always on)
   support     one generated translation unit: dispatch table, native pointers for rewritten code-address
               constants, a trampoline through the GOT slot for every called PLT stub (imports resolve when the
               guest data is loaded), a named-fault stub for every other called guest function that has no body,
@@ -22,7 +23,8 @@ and unchanged objects are not rebuilt:
 The host links ``objects`` with ``link_args`` and maps the guest data (``sysvmatch.guest_bundle``) at the image
 base with ``svm_standalone_linux.hpp``. Output: ``<work_dir>/build_host/`` and ``fuse_manifest.json`` in it.
 
-Usage: python -m sysvmatch.fuse [--complete] [--coverage] [--jobs N] [--exclude-file vas.txt]
+Usage: python -m sysvmatch.fuse [--complete] [--coverage] [--deobfuscate {off,obj,diff} [--strict-deobf]]
+                               [--jobs N] [--exclude-file vas.txt]
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from sysvmatch import overrides as _overrides
 from sysvmatch import target as _T
@@ -126,12 +129,15 @@ def stage_parse(files: list[Path], texts: dict[Path, str], excluded: frozenset[i
 
 
 # ---- stage: transform ----------------------------------------------------------------------------------------
-def transform_text(text: str, drop: set[int], def_nstk: dict[int, int], codeptr_vas: frozenset[int]) -> tuple[str, dict]:
+def transform_text(text: str, drop: set[int], def_nstk: dict[int, int], codeptr_vas: frozenset[int],
+                   gate: Callable[[str], str] | None = None) -> tuple[str, dict]:
     stats = {"dropped": 0, "arity_widened": 0, "arity_skipped": 0, "code_ptrs": []}
     if drop:
         text, stats["dropped"] = strip_superseded_defs(text, frozenset(drop))
     if def_nstk:
         text, stats["arity_widened"], stats["arity_skipped"] = reconcile_call_arity(text, def_nstk)
+    if gate is not None:  # de-obfuscation sees the text as compiled, before the code-pointer token rewrite
+        text = gate(text)
     if codeptr_vas:
         text, used = rewrite_code_ptrs(text, codeptr_vas)
         stats["code_ptrs"] = sorted(used)
@@ -255,9 +261,18 @@ def compile_sources(sources: list[tuple[Path, Path, list[str]]], cxx: str, jobs:
 
 
 # ---- driver --------------------------------------------------------------------------------------------------
+class AbiRisk(RuntimeError):
+    """--strict-abi: a call site and the definition it calls disagree on the return kind (sysvmatch.abi_check)."""
+
+
+class DeobfuscationNotProven(RuntimeError):
+    """--strict-deobf: some function's de-obfuscated body failed its check or has no evidence."""
+
+
 def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int] = frozenset(), jobs: int = 0,
          out_dir: Path | None = None, cxx: str = "clang++", opt: str = "O2", march: str = "x86-64-v3",
-         allow_unproven_groups: bool = False) -> FuseResult:
+         allow_unproven_groups: bool = False, deobfuscate: str = "off", strict_deobf: bool = False,
+         strict_abi: bool = False) -> FuseResult:
     t0 = time.time()
     tgt = _T.get_target()
     out_dir = out_dir or (tgt.work_dir / "build_host")
@@ -292,8 +307,13 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
     codeptrs: set[int] = set()
     stats_total = {"dropped": 0, "arity_widened": 0, "arity_skipped": 0}
     root = shards_root()
+    rewrite_files = {b.file for b in adm.admitted if b.kind == "rewrite"}  # hand-written: parity is their evidence
+    gated = _gate_files(files, texts, drop, def_nstk, rewrite_files, deobfuscate, out_dir, jobs) if deobfuscate != "off" else None
+    shipped_texts: list[str] = []
     for i, f in enumerate(files):
-        text, st = transform_text(texts[f], drop.get(f, set()), def_nstk, codeptr_vas)
+        gate = (lambda _t, _f=f: gated[0][_f]) if gated and f in gated[0] else None
+        text, st = transform_text(texts[f], drop.get(f, set()), def_nstk, codeptr_vas, gate)
+        shipped_texts.append(text)
         for k in stats_total:
             stats_total[k] += st[k]
         codeptrs.update(st["code_ptrs"])
@@ -307,6 +327,16 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
         if not dst.exists() or dst.read_text("utf-8") != text:
             dst.write_text(text, encoding="utf-8")
         sources.append((dst, out_dir / "obj" / f"{i:05d}_{rel.stem}.o", cflags))
+
+    from sysvmatch import abi_check
+
+    risks = abi_check.return_kind_risks({va: d.ret for va, d in defined.items()},
+                                        abi_check.expected_return_types(shipped_texts),
+                                        abi_check.load_index_kinds(tgt.abi_signatures))
+    risk_kinds: dict[str, int] = {}
+    for rs in risks.values():
+        for r in rs:
+            risk_kinds[r.split(":", 1)[0]] = risk_kinds.get(r.split(":", 1)[0], 0) + 1
 
     missing = sorted(callees - set(defined))
     plt = {va: slot for va in missing if (slot := plt_slot(tgt.read, va)) is not None}
@@ -333,13 +363,55 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
         "code_ptrs": len(codeptrs),
         "transform": stats_total,
         "overrides": override_report,
+        "deobfuscation": gated[1] if gated else {"tier": "off"},
+        "abi_risks": {"functions": len(risks), "kinds": risk_kinds,
+                      "by_function": {f"0x{va:08x}": rs for va, rs in sorted(risks.items())}},
         "objects": record,
         "rebuilt_objects": rebuilt,
         "link_args": str(out_dir / "link_args.rsp"),
         "elapsed_sec": round(time.time() - t0, 2),
     }
     manifest_path.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+    if strict_abi and risks:
+        raise AbiRisk(f"{len(risks)} functions disagree with their callers on the return kind ({risk_kinds}); "
+                      f"see abi_risks in {manifest_path}")
+    if strict_deobf and gated and (gated[1]["fail"] or gated[1]["unproven"]):
+        raise DeobfuscationNotProven(f"{gated[1]['fail']} failed and {gated[1]['unproven']} unproven de-obfuscated "
+                                     f"bodies (raw bodies were built; see {manifest_path})")
     return FuseResult(out_dir, objects, link_args, defined, missing, manifest)
+
+
+def _gate_files(files: list[Path], texts: dict[Path, str], drop: dict[Path, set[int]], def_nstk: dict[int, int],
+                skip: set[Path], tier: str, out_dir: Path, jobs: int) -> tuple[dict[Path, str], dict]:
+    """De-obfuscate each file through the gate; returns the gated texts and the report."""
+    from sysvmatch import deobf_gate
+
+    cache_path = out_dir / "deobf_verdicts.json"
+    cache = json.loads(cache_path.read_text("utf-8")) if cache_path.exists() else {}
+    checker, close = deobf_gate.make_checker(tier)
+
+    def one(f: Path) -> tuple[Path, deobf_gate.GateResult]:
+        pre, _st = transform_text(texts[f], drop.get(f, set()), def_nstk, frozenset())
+        return f, deobf_gate.gate_shard(pre, checker, cache)
+
+    todo = [f for f in files if f not in skip]
+    try:
+        if tier == "diff":  # one sandbox
+            results = [one(f) for f in todo]
+        else:
+            with ThreadPoolExecutor(max_workers=jobs or (os.cpu_count() or 4)) as ex:
+                results = list(ex.map(one, todo))
+    finally:
+        close()
+    out: dict[Path, str] = {}
+    verdicts = []
+    for f, r in results:
+        out[f] = r.text
+        cache.update(r.cache_updates)
+        verdicts += list(r.verdicts.values())
+    cache_path.write_text(json.dumps(cache, indent=0, sort_keys=True) + "\n", encoding="utf-8")
+    report = {"tier": tier, **deobf_gate.summarize(verdicts)}
+    return out, report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -351,6 +423,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--opt-level", default="O2", choices=["O0", "O1", "O2", "O3"])
     ap.add_argument("--march", default="x86-64-v3")
     ap.add_argument("--allow-unproven-groups", action="store_true")
+    ap.add_argument("--deobfuscate", default="off", choices=["off", "obj", "diff"],
+                    help="de-obfuscate, shipping each changed function only with evidence (diff: sandbox fallback)")
+    ap.add_argument("--strict-deobf", action="store_true", help="fail when any de-obfuscated body fails or is unproven")
+    ap.add_argument("--strict-abi", action="store_true", help="fail when the return-kind risk ledger is not empty")
     args = ap.parse_args(argv)
     excluded: set[int] = set()
     if args.exclude_file:
@@ -359,10 +435,17 @@ def main(argv: list[str] | None = None) -> int:
             if s:
                 excluded.add(int(s, 16))
     res = fuse(complete=args.complete, coverage=args.coverage, excluded=frozenset(excluded), jobs=args.jobs,
-               opt=args.opt_level, march=args.march, allow_unproven_groups=args.allow_unproven_groups)
+               opt=args.opt_level, march=args.march, allow_unproven_groups=args.allow_unproven_groups,
+               deobfuscate=args.deobfuscate, strict_deobf=args.strict_deobf, strict_abi=args.strict_abi)
     m = res.manifest
+    d = m["deobfuscation"]
+    if d["tier"] != "off":
+        print(f"[fuse] de-obfuscation ({d['tier']}): {d['pass']} pass {d['by_evidence']}, {d['fail']} fail, "
+              f"{d['unproven']} unproven, quarantined {d['quarantined']}")
     print(f"[fuse] {m['defined']} functions from {len(m['files'])} files, {len(res.missing)} missing, "
           f"{m['rebuilt_objects']} objects rebuilt in {m['elapsed_sec']}s -> {res.out_dir}")
+    if m["abi_risks"]["functions"]:
+        print(f"[fuse] ABI risk ledger: {m['abi_risks']['functions']} functions {m['abi_risks']['kinds']}")
     return 0
 
 

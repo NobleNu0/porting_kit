@@ -58,26 +58,18 @@ def _sha256_file(path: Path) -> str:
 
 
 def _rewrite_for_pic_alias(rep_va: int, sha12: str, cpp_code: str) -> tuple[str, str, str]:
-    """Rename svm_va_{rep_va:08x} -> svm_pic_{sha12} and extract its C++ prototype prefix for aliases."""
+    """Rename svm_va_{rep_va:08x} -> svm_pic_{sha12} and extract its prototype prefix for aliases.
+
+    The alias keeps the body's return type (any lifted kind), so the builders see what the shared body returns."""
     old_sym = f"svm_va_{rep_va:08x}"
     pic_sym = f"svm_pic_{sha12}"
     renamed = cpp_code.replace(old_sym, pic_sym)
-
-    body_lines: list[str] = []
-    ret_type = "uint64_t"
-    param_sig = "()"
-    sig_re = re.compile(rf'^extern\s+"C"\s+([^\s]+)\s+{re.escape(pic_sym)}(\([^)]*\))\s*\{{?')
-    for ln in renamed.splitlines():
-        s = ln.strip()
-        if s == '#include "svm_runtime.hpp"':
-            continue
-        m = sig_re.match(s)
-        if m and param_sig == "()":
-            ret_type, param_sig = m.group(1), m.group(2)
-        body_lines.append(ln)
+    m = re.search(rf'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+{re.escape(pic_sym)}\s*\(', renamed)
+    ret_type = m.group(1) if m else "uint64_t"
+    body_lines = [ln for ln in renamed.splitlines() if ln.strip() != '#include "svm_runtime.hpp"']
     while body_lines and not body_lines[0].strip():
         body_lines.pop(0)
-    return pic_sym, f"{ret_type} __SYM__{param_sig}", "\n".join(body_lines)
+    return pic_sym, f"{ret_type} __SYM__()", "\n".join(body_lines)
 
 
 def main() -> None:

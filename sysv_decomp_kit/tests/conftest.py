@@ -25,7 +25,7 @@ LINUX_X64_CLANG = (
 needs_linux_x64_clang = pytest.mark.skipif(not LINUX_X64_CLANG, reason="needs Linux x86-64 with clang")
 
 
-def build_synthetic_target(work: Path, source: str = SYNTH_C, extra_flags: tuple[str, ...] = ()):
+def build_synthetic_target(work: Path, source: str = SYNTH_C, extra_flags: tuple[str, ...] = (), **cfg_extra):
     src = work / "synth.c"
     src.write_text(source, encoding="utf-8")
     elf = work / "synth.so"
@@ -39,6 +39,7 @@ def build_synthetic_target(work: Path, source: str = SYNTH_C, extra_flags: tuple
         "db_path": "index.sqlite",
         "work_dir": "work",
         "image_base": "0x100000000",
+        **cfg_extra,
     }
     (work / "target.json").write_text(json.dumps(cfg), encoding="utf-8")
 

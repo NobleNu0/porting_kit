@@ -32,6 +32,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_RE
 
 from sysvmatch import overrides as _overrides
 from sysvmatch import target as _T
+from sysvmatch import abi_check as _abi_check
 from sysvmatch.deobfuscate import _is_real_definition, _load_recovered_syms, deobfuscate_shard_cpp
 
 RUNTIME_INC = _T.RUNTIME_INCLUDE_DIR
@@ -82,8 +83,8 @@ LLVM_LIB = os.environ.get("SYSVMATCH_WIN_LLVM_LIB", "llvm-lib")
 
 DEF_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+(svm_va_([0-9a-fA-F]{8}))\s*\(')
 CALLEE_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+__svm_va_([0-9a-fA-F]{8})\s*\(')
-PIC_START_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?uint64_t\s+(svm_pic_[0-9a-fA-F]+)\s*\(')
-PIC_ALIAS_RE = re.compile(r'uint64_t\s+svm_va_([0-9a-fA-F]{8})\s*\(\)\s*__attribute__\(\(alias\("([^"]+)"\)\)\)')
+PIC_START_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+(svm_pic_[0-9a-fA-F]+)\s*\(')
+PIC_ALIAS_RE = re.compile(r'(?:[A-Za-z0-9_:]+)\s+svm_va_([0-9a-fA-F]{8})\s*\(\)\s*__attribute__\(\(alias\("([^"]+)"\)\)\)')
 
 _UNSAFE_MNEMONICS = {
     "xgetbv",
@@ -728,6 +729,7 @@ _DEOBF_DIRECT_MAP: dict[int, tuple[str, str, int]] | None = None
 _DEOBF_CODEPTR_VAS: frozenset[int] | None = None
 _DEOBF_SUPERSEDED_VAS: frozenset[int] | None = None
 _DEOBF_DEF_NSTK: dict[int, int] | None = None
+_DEOBF_GATE: tuple[object, dict] | None = None  # (deobf_gate.Checker, verdict cache) when de-obfuscation is verified
 _SHARD_DEF_RE = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?[A-Za-z0-9_:]+\s+svm_va_([0-9a-fA-F]{8})\s*\(')
 
 
@@ -947,9 +949,9 @@ def rewrite_code_ptrs(txt: str, codeptr_vas: frozenset[int] | set[int]) -> tuple
 
 def _init_deobf_worker(
     direct_map_path: str, codeptr_vas: list[int] | None = None, superseded_vas: list[int] | None = None,
-    def_nstk: dict[int, int] | None = None,
+    def_nstk: dict[int, int] | None = None, verify_tier: str = "none", cache_path: str = "",
 ) -> None:
-    global _DEOBF_SYMS, _DEOBF_DIRECT_MAP, _DEOBF_CODEPTR_VAS, _DEOBF_SUPERSEDED_VAS, _DEOBF_DEF_NSTK
+    global _DEOBF_SYMS, _DEOBF_DIRECT_MAP, _DEOBF_CODEPTR_VAS, _DEOBF_SUPERSEDED_VAS, _DEOBF_DEF_NSTK, _DEOBF_GATE
     _DEOBF_SYMS = _load_recovered_syms()
     p = Path(direct_map_path)
     if p.exists():
@@ -960,9 +962,18 @@ def _init_deobf_worker(
     _DEOBF_CODEPTR_VAS = frozenset(codeptr_vas) if codeptr_vas else None
     _DEOBF_SUPERSEDED_VAS = frozenset(superseded_vas) if superseded_vas else None
     _DEOBF_DEF_NSTK = def_nstk or None
+    if verify_tier != "none":
+        from sysvmatch import deobf_gate
+
+        cp = Path(cache_path) if cache_path else None
+        cache = json.loads(cp.read_text("utf-8")) if cp is not None and cp.exists() else {}
+        checker, _close = deobf_gate.make_checker(verify_tier)  # the worker's sandbox lives as long as the worker
+        _DEOBF_GATE = (checker, cache)
+    else:
+        _DEOBF_GATE = None
 
 
-def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int], list[int], list[int]]:
+def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int], list[int], list[int], list[dict], dict]:
     src_s, dst_s, rebuild = task
     src_p = Path(src_s)
     dst_p = Path(dst_s)
@@ -974,12 +985,30 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
     n_widened = n_wskip = 0
     if _DEOBF_DEF_NSTK:
         raw_txt, n_widened, n_wskip = reconcile_call_arity(raw_txt, _DEOBF_DEF_NSTK)
-    deob_txt, stats = deobfuscate_shard_cpp(
-        raw_txt,
-        sym_map=sym_map,
-        struct_layouts=struct_layouts,
-        direct_callee_map=_DEOBF_DIRECT_MAP,
-    )
+    verdicts: list[dict] = []
+    cache_updates: dict = {}
+    if "SVM_RW_FORWARD(" in raw_txt:  # hand-written rewrites: parity is their evidence, the passes leave them alone
+        from sysvmatch.deobfuscate import ALL_PASSES, shard_function_spans
+
+        deob_txt, stats = deobfuscate_shard_cpp(raw_txt, disabled_by_va={
+            va: ALL_PASSES for va, _a, _b in shard_function_spans(raw_txt.splitlines())})
+        deob_txt = raw_txt
+    elif _DEOBF_GATE is not None:
+        from sysvmatch import deobf_gate
+
+        checker, cache = _DEOBF_GATE
+        res = deobf_gate.gate_shard(raw_txt, checker, cache, sym_map=sym_map, struct_layouts=struct_layouts,
+                                    direct_callee_map=_DEOBF_DIRECT_MAP)
+        deob_txt, stats = res.text, res.stats
+        verdicts = [v.to_json() for v in res.verdicts.values()]
+        cache_updates = res.cache_updates
+    else:
+        deob_txt, stats = deobfuscate_shard_cpp(
+            raw_txt,
+            sym_map=sym_map,
+            struct_layouts=struct_layouts,
+            direct_callee_map=_DEOBF_DIRECT_MAP,
+        )
     used_fp: set[int] = set()
     if _DEOBF_CODEPTR_VAS:
         deob_txt, used_fp = rewrite_code_ptrs(deob_txt, _DEOBF_CODEPTR_VAS)
@@ -989,7 +1018,7 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
     rem_callees = [int(hva, 16) for _rt, hva in CALLEE_RE.findall(deob_txt)]
     stats["arity_widened"] = n_widened
     stats["arity_skipped"] = n_wskip
-    return stats, rem_callees, sorted(used_fp)
+    return stats, rem_callees, sorted(used_fp), verdicts, cache_updates
 
 
 def main() -> None:
@@ -1006,6 +1035,13 @@ def main() -> None:
     ap.add_argument("--thinlto", action="store_true", help="Enable -flto=thin across shards")
     ap.add_argument("--deobfuscate", dest="deobfuscate", action="store_true", help="Run deobfuscate_shard_cpp into <build>/decomp_deobf/")
     ap.add_argument("--no-deobfuscate", dest="deobfuscate", action="store_false", help="Compile raw shards without de-obfuscation")
+    ap.add_argument("--deobf-verify", default="obj", choices=["obj", "diff", "none"],
+                    help="evidence each de-obfuscated function needs to ship (sysvmatch.deobf_gate); 'none' ships "
+                         "every de-obfuscated body unchecked and reports them all as unproven")
+    ap.add_argument("--strict-abi", action="store_true",
+                    help="--complete: fail when the ABI risk ledger (reports/complete_abi_risks.json) is not empty")
+    ap.add_argument("--strict-deobf", action="store_true",
+                    help="fail when any function's de-obfuscation failed its check or is unproven")
     ap.set_defaults(deobfuscate=True)
     ap.add_argument("--exclude-file", default="")
     ap.add_argument(
@@ -1227,13 +1263,14 @@ def main() -> None:
 
     # Extract canonical PIC stubs & aliases via brace-matching (skip ELF __attribute__((alias)) on COFF)
     pic_bodies: dict[str, str] = {}
+    pic_ret: dict[str, str] = {}  # PIC body -> its return type (any lifted kind)
     pic_aliases: list[tuple[int, str]] = []
     pic_musttail_safe: set[str] = set()
     pic_atomic: set[str] = set()
     for pp in pic_dups:
         ptxt = pp.read_text("utf-8", errors="replace")
         for m in PIC_START_RE.finditer(ptxt):
-            psym = m.group(1)
+            p_rt, psym = m.group(1), m.group(2)
             if psym not in pic_bodies:
                 start = m.start()
                 brace_pos = ptxt.find("{", m.end())
@@ -1251,7 +1288,7 @@ def main() -> None:
                                 break
                     body = ptxt[start:end_pos]
                     if "SVM_SYSV_ABI" not in body.split("{", 1)[0]:
-                        body = body.replace('extern "C" uint64_t ', 'extern "C" SVM_SYSV_ABI uint64_t ', 1)
+                        body = body.replace(f'extern "C" {p_rt} ', f'extern "C" SVM_SYSV_ABI {p_rt} ', 1)
                     if "svm::atomic_" in body:
                         pic_atomic.add(psym)
                     p_hdr_line = body.split("{", 1)[0]
@@ -1269,7 +1306,7 @@ def main() -> None:
                                 t_ret = mmt.group(2).strip()
                                 t_args = [a for a in mmt.group(3).split(",") if a.strip()]
                                 tgt_e = mmt.group(4)
-                                if t_ret == "uint64_t" and len(t_args) == h_na and "__svm_va_" not in tgt_e and "stk[" not in pln and "&stk" not in pln:
+                                if t_ret == p_rt and len(t_args) == h_na and "__svm_va_" not in tgt_e and "stk[" not in pln and "&stk" not in pln:
                                     mt_ok = True
                                     if "SVM_MUSTTAIL" not in pln:
                                         pln = f"{mmt.group(1)}SVM_MUSTTAIL {pln.lstrip()}"
@@ -1282,6 +1319,7 @@ def main() -> None:
                         pic_musttail_safe.add(psym)
                         body = "\n".join(new_p_lines)
                     pic_bodies[psym] = body
+                    pic_ret[psym] = p_rt
         for hex_va, target_sym in PIC_ALIAS_RE.findall(ptxt):
             va = int(hex_va, 16)
             pic_aliases.append((va, target_sym))
@@ -1339,30 +1377,9 @@ def main() -> None:
             print(f"[win-dll] WARN: could not load {abi_sigs_path}: {exc}", flush=True)
 
     def abi_ret_compatible(va: int, ret_type: str) -> bool:
-        rk = abi_ret_by_va.get(va, "i64")
-        if rk == "i128":
-            return ret_type == "svm::Ret128"
-        if rk == "xmm2":
-            return ret_type == "svm::RetXmm2"
-        if rk == "xmm":
-            return ret_type in ("__m128", "svm::RetXmm2")
-        return True
+        return _abi_check.index_compatible(abi_ret_by_va.get(va, "i64"), ret_type)
 
-    def caller_ret_compatible(def_rt: str, exp_set: set[str] | None) -> bool:
-        if not exp_set:
-            return True
-        live = {exp_rt for exp_rt in exp_set if exp_rt != "void"}
-        if not live:
-            return True
-        if def_rt == "uint64_t":
-            return all(exp_rt == "uint64_t" for exp_rt in live)
-        if def_rt == "__m128":
-            return all(exp_rt == "__m128" for exp_rt in live)
-        if def_rt == "svm::Ret128":
-            return all(exp_rt in ("svm::Ret128", "uint64_t") for exp_rt in live)
-        if def_rt == "svm::RetXmm2":
-            return all(exp_rt in ("svm::RetXmm2", "__m128") for exp_rt in live)
-        return all(exp_rt == def_rt for exp_rt in live)
+    caller_ret_compatible = _abi_check.caller_compatible
 
     abi_mismatch_filtered = 0
     small_direct_count = 0
@@ -1434,12 +1451,13 @@ def main() -> None:
             continue
         if va in clobber_callers and gate(va, "clobber_caller"):
             continue
-        if not abi_ret_compatible(va, "uint64_t"):
+        p_rt = pic_ret.get(psym, "uint64_t")
+        if not abi_ret_compatible(va, p_rt):
             abi_mismatch_filtered += 1
-            if gate(va, f"abi_ret:{abi_ret_by_va.get(va)}!=uint64_t"):
+            if gate(va, f"abi_ret:{abi_ret_by_va.get(va)}!={p_rt}"):
                 continue
         exp_set = expected_ret_types.get(va)
-        if not caller_ret_compatible("uint64_t", exp_set) and gate(va, f"caller_ret:{sorted(exp_set or [])}!=uint64_t"):
+        if not caller_ret_compatible(p_rt, exp_set) and gate(va, f"caller_ret:{sorted(exp_set or [])}!={p_rt}"):
             continue
         sz = func_sizes.get(va, 0)
         off = va_to_file_offset(phdrs, va)
@@ -1452,7 +1470,7 @@ def main() -> None:
         p_slice = p_hdr[p0 + 1 : p1].strip() if (p0 != -1 and p1 > p0) else ""
         p_na = len([a for a in p_slice.split(",") if a.strip()]) if (p_slice and p_slice != "void") else 0
         p_patch_ok = check_patch_safe(
-            md, orig_img[off : off + sz], va, sz, "uint64_t",
+            md, orig_img[off : off + sz], va, sz, p_rt,
             allow_atomic_lock=is_p_atom,
             allow_musttail_indirect=is_p_mt,
             n_stk=max(4, p_na - 14),
@@ -1466,10 +1484,20 @@ def main() -> None:
             if is_p_mt:
                 indirect_tail_kept += 1
             table_entries.append((va, sz, flags, psym))
-            def_sig_by_va[va] = (psym, "uint64_t", p_na)
+            def_sig_by_va[va] = (psym, p_rt, p_na)
 
     table_entries.sort(key=lambda t: t[0])
     table_sym_by_va: dict[int, str] = {va: sym for va, _sz, _fl, sym in table_entries}
+    if args.strict_abi and args.complete and complete_risks:
+        risk_path = _T.reports_dir() / "complete_abi_risks.json"
+        risk_path.parent.mkdir(parents=True, exist_ok=True)
+        risk_path.write_text(json.dumps(
+            {f"0x{va:08x}": rs for va, rs in sorted(complete_risks.items())}, indent=0) + "\n", encoding="utf-8")
+        kinds: dict[str, int] = {}
+        for rs in complete_risks.values():
+            for r in rs:
+                kinds[r.split(":", 1)[0]] = kinds.get(r.split(":", 1)[0], 0) + 1
+        raise SystemExit(f"--strict-abi: {len(complete_risks)} functions in the ABI risk ledger ({kinds}); see {risk_path}")
 
     codeptr_vas: frozenset[int] = frozenset(table_sym_by_va) if args.complete else frozenset()
     codeptr_used: set[int] = set()
@@ -1535,12 +1563,17 @@ def main() -> None:
         }
         bridge_callees = {int(hva, 16) for _rt, hva in CALLEE_RE.findall(pic_text)}
         deobf_workers = min(12, os.cpu_count() or 8)
+        verdict_cache_path = out_build_dir / "deobf_verdicts.json"
+        verdict_cache = json.loads(verdict_cache_path.read_text("utf-8")) if verdict_cache_path.exists() else {}
+        all_verdicts: list[dict] = []
         with ProcessPoolExecutor(
             max_workers=deobf_workers, initializer=_init_deobf_worker,
             initargs=(str(DIRECT_CALLEE_MAP_PATH), sorted(codeptr_vas) or None, sorted(superseded_vas) or None,
-                      def_nstk or None),
+                      def_nstk or None, args.deobf_verify, str(verdict_cache_path)),
         ) as dex:
-            for st, rem_callees, used_fp in dex.map(_deobfuscate_shard_task, tasks, chunksize=8):
+            for st, rem_callees, used_fp, verdicts, cache_updates in dex.map(_deobfuscate_shard_task, tasks, chunksize=8):
+                all_verdicts += verdicts
+                verdict_cache.update(cache_updates)
                 arity_widened += st.get("arity_widened", 0)
                 arity_skipped += st.get("arity_skipped", 0)
                 bridge_callees.update(rem_callees)
@@ -1565,6 +1598,23 @@ def main() -> None:
                     corpus_agg[k] += st[k]
         fused_callees_count = corpus_agg["direct_callees_fused"]
         compile_shards = deobf_paths
+        if args.deobf_verify != "none":
+            verdict_cache_path.write_text(json.dumps(verdict_cache, indent=0, sort_keys=True) + "\n", encoding="utf-8")
+            n_by = {s: sum(1 for v in all_verdicts if v["status"] == s) for s in ("pass", "fail", "unproven")}
+            quarantined: dict[str, int] = {}
+            for v in all_verdicts:
+                if v["status"] == "pass":
+                    for q in v["quarantined"]:
+                        quarantined[q] = quarantined.get(q, 0) + 1
+            corpus_agg["deobf_verify"] = args.deobf_verify
+            corpus_agg["deobf_pass"], corpus_agg["deobf_fail"], corpus_agg["deobf_unproven"] = (
+                n_by["pass"], n_by["fail"], n_by["unproven"])
+            corpus_agg["deobf_quarantined"] = quarantined
+            corpus_agg["deobf_not_shipped"] = [v for v in all_verdicts if v["status"] != "pass"][:500]
+        else:
+            corpus_agg["deobf_verify"] = "none"
+            corpus_agg["deobf_pass"] = corpus_agg["deobf_fail"] = 0
+            corpus_agg["deobf_unproven"] = corpus_agg["functions_processed"]
     elif args.deobfuscate and DEOBF_DIR.exists():
         deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
         if all(dp.exists() for dp in deobf_paths):
@@ -1737,9 +1787,15 @@ def main() -> None:
             risk_path = _T.reports_dir() / "complete_abi_risks.json"
             risk_path.write_text(json.dumps(
                 {f"0x{va:08x}": rs for va, rs in sorted(complete_risks.items())}, indent=0) + "\n", encoding="utf-8")
+
         corpus_agg["elapsed_sec"] = round(time.time() - t_deob, 2)
         CORPUS_DEOBF_REPORT.parent.mkdir(parents=True, exist_ok=True)
         CORPUS_DEOBF_REPORT.write_text(json.dumps(corpus_agg, indent=2) + "\n", encoding="utf-8")
+        print(f"[win-dll] De-obfuscation evidence ({corpus_agg['deobf_verify']}): {corpus_agg['deobf_pass']:,} pass, "
+              f"{corpus_agg['deobf_fail']:,} fail, {corpus_agg['deobf_unproven']:,} unproven (raw bodies built)", flush=True)
+        if args.strict_deobf and (corpus_agg["deobf_fail"] or corpus_agg["deobf_unproven"]):
+            raise SystemExit(f"--strict-deobf: {corpus_agg['deobf_fail']} failed and {corpus_agg['deobf_unproven']} "
+                             f"unproven de-obfuscated bodies (see {CORPUS_DEOBF_REPORT})")
         print(
             f"[win-dll] De-obfuscated {len(shards)} shards ({corpus_agg['functions_processed']:,} funcs) in "
             f"{corpus_agg['elapsed_sec']:.1f}s: dead_flags={corpus_agg['dead_flags_removed']:,}, "

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
 from typing import Any
 
 from sysvmatch import target as _T
@@ -47,13 +48,90 @@ def _load_recovered_syms() -> tuple[dict[int, dict[str, Any]], dict[str, list[di
     return fmap, layouts
 
 
+@dataclass(frozen=True)
+class Pass:
+    """One de-obfuscation pass. Bump `version` whenever its output can change: cached verdicts key on it."""
+
+    name: str
+    version: int
+    stats: tuple[str, ...]
+    doc: str
+    shard_level: bool = False  # applied while splitting the shard, before the per-function passes
+
+
+PASSES: tuple[Pass, ...] = (
+    Pass("direct_callee_fusion", 1, ("direct_callees_fused",),
+         "`__svm_va_X(` -> `svm_va_X(` when the callee's corpus signature matches the declaration", True),
+    Pass("div8_helpers", 1, (), "8-bit `div`/`idiv` inline asm -> svm::udiv8 / svm::sdiv8", True),
+    Pass("dead_flags", 1, ("dead_flags_removed",), "flag assignments overwritten before any read in a straight-line run"),
+    Pass("unused_temps", 1, ("unused_locals_pruned",), "`_r`/`_a`/`_b` temporaries left unused inside flag blocks"),
+    Pass("fallthrough_gotos", 1, ("fallthrough_gotos_removed",), "`goto L;` immediately followed by `L:`"),
+    Pass("dead_labels", 1, ("dead_labels_removed",), "labels nothing jumps to"),
+    Pass("if_else_diamonds", 1, ("structured_if_else",), "`if (c) goto E; T goto X; E: F X:` -> if/else"),
+    Pass("forward_skip_ifs", 1, ("structured_ifs",), "`if (c) goto S; B S:` -> `if (!c) { B }`"),
+    Pass("identity_folding", 1, ("folded_identities",), "`reg + 0ULL` and self-assignments"),
+    Pass("condition_fusion", 1, ("fused_conditions",), "a cmp/test flag block feeding one `if (fl_..)` -> one condition"),
+    Pass("do_while_loops", 1, ("structured_loops",), "`L: B if (c) goto L;` -> do-while"),
+    Pass("cast_cleanup", 1, (), "redundant casts, offset formatting, double parentheses"),
+    Pass("stack_frame_elision", 1, ("stack_frames_elided",), "the simulated stack frame when nothing reads it"),
+    Pass("unused_locals", 1, ("unused_locals_pruned",), "unused flag, YMM and callee-saved register locals"),
+    Pass("musttail", 1, ("musttail_annotated",), "SVM_MUSTTAIL on signature-matching indirect tail calls; callee name comments"),
+    Pass("symbol_comments", 1, (), "recovered symbol, role and struct-field comments"),
+)
+PASS_NAMES: tuple[str, ...] = tuple(p.name for p in PASSES)
+ALL_PASSES: frozenset[str] = frozenset(PASS_NAMES)
+
+
+def pass_set_version(disabled: frozenset[str] = frozenset()) -> str:
+    """Identity of the enabled pass set and versions (part of every cached verdict's key)."""
+    return ",".join(f"{p.name}@{p.version}" for p in PASSES if p.name not in disabled)
+
+
+class _PassGate:
+    """Brackets each pass inside deobfuscate_function_cpp: a disabled pass's output and statistics are discarded."""
+
+    def __init__(self, stats: dict[str, int], disabled: frozenset[str], applied: list[str] | None):
+        self.stats, self.disabled, self.applied = stats, disabled, applied
+        self.name: str | None = None
+        self.saved: Any = None
+        self.saved_stats: dict[str, int] = {}
+
+    def open(self, name: str, state: Any) -> None:
+        assert name in ALL_PASSES, name
+        self.name, self.saved, self.saved_stats = name, _copy_state(state), dict(self.stats)
+
+    def close(self, state: Any) -> Any:
+        name, self.name = self.name, None
+        if name is None:
+            return state
+        if name in self.disabled:
+            self.stats.clear()
+            self.stats.update(self.saved_stats)
+            return self.saved
+        if self.applied is not None and state != self.saved and name not in self.applied:
+            self.applied.append(name)
+        return state
+
+
+def _copy_state(state: Any) -> Any:
+    if isinstance(state, list):
+        return list(state)
+    if isinstance(state, tuple):
+        return tuple(_copy_state(x) for x in state)
+    return state
+
+
 def deobfuscate_function_cpp(
     cpp: str,
     va: int | None = None,
     sym_map: dict[int, dict[str, Any]] | None = None,
     struct_layouts: dict[str, list[dict[str, Any]]] | None = None,
+    disabled: frozenset[str] = frozenset(),
+    applied: list[str] | None = None,
 ) -> tuple[str, dict[str, int]]:
-    """Apply conservative, semantics-preserving cleanup passes to one lifted C++20 function."""
+    """Apply conservative, semantics-preserving cleanup passes to one lifted C++20 function.
+
+    `disabled`: pass names (PASSES) to skip. `applied`: if given, receives the names of passes that changed the text."""
     stats = {
         "dead_flags_removed": 0,
         "unused_locals_pruned": 0,
@@ -80,6 +158,8 @@ def deobfuscate_function_cpp(
                 va = int(m.group(2), 16)
                 break
 
+    _g = _PassGate(stats, disabled, applied)
+    _g.open("dead_flags", lines)
     # Pass 2: Intra-block dead flag assignment elimination (backward liveness per straight-line run)
     # Split inline flag-assign chains on lines containing `; fl_... =` safely only when there is no control/call inside that chain.
     dead: set[str] = set()
@@ -153,6 +233,8 @@ def deobfuscate_function_cpp(
 
     lines = list(reversed(cleaned_lines))
 
+    lines = _g.close(lines)
+    _g.open("unused_temps", lines)
     # Pass 2b: Prune local `_r` / `_a` / `_b` temporaries left unused after dead-flag elimination inside `{ ... }` blocks
     # (strip declaration cleanly if pure; keep side-effecting RHS, including svm::rd faults, via `static_cast<void>`).
     temp_var_re = re.compile(
@@ -213,6 +295,8 @@ def deobfuscate_function_cpp(
         idx += 1
     lines = lines_2b
 
+    lines = _g.close(lines)
+    _g.open("fallthrough_gotos", lines)
     # Pass 4: Trivial fallthrough goto removal (`goto L_X;` followed immediately by `L_X:`)
     no_ft_lines: list[str] = []
     n_ln = len(lines)
@@ -231,6 +315,8 @@ def deobfuscate_function_cpp(
         no_ft_lines.append(ln)
     lines = no_ft_lines
 
+    lines = _g.close(lines)
+    _g.open("dead_labels", lines)
     # Pass 5a: Remove unreferenced labels (labels with 0 incoming goto/switch references)
     goto_ref_re = re.compile(r"\bgoto\s+(L_[0-9a-fA-F]+);")
     def _recompute_label_refs(cur_lines: list[str]) -> dict[str, int]:
@@ -280,6 +366,8 @@ def deobfuscate_function_cpp(
                 return False
         return depth == 0
 
+    lines = _g.close(lines)
+    _g.open("if_else_diamonds", lines)
     # Pass 10a: Diamond `if (cond) goto L_else; <then> goto L_end; L_else:; <else> L_end:;` -> `if (!(cond)) { ... } else { ... }`
     if_goto_re = re.compile(r"^(\s*)if\s*\((.+)\)\s*goto\s+(L_[0-9a-fA-F]+);\s*$")
     diamond_lines: list[str] = []
@@ -326,6 +414,8 @@ def deobfuscate_function_cpp(
     lines = diamond_lines
     label_refs = _recompute_label_refs(lines)
 
+    lines = _g.close(lines)
+    _g.open("forward_skip_ifs", lines)
     # Pass 5b: Simple single-entry forward-skip `if (cond) goto L_skip; <stmts> L_skip:` -> `if (!(cond)) { ... }`
     struct_lines: list[str] = []
     si = 0
@@ -377,6 +467,8 @@ def deobfuscate_function_cpp(
         si += 1
     lines = struct_lines
 
+    lines = _g.close(lines)
+    _g.open("dead_labels", lines)
     # Re-prune any labels now unreferenced after 10a/5b
     label_refs = _recompute_label_refs(lines)
     pruned_lbl2: list[str] = []
@@ -388,6 +480,8 @@ def deobfuscate_function_cpp(
         pruned_lbl2.append(ln)
     lines = pruned_lbl2
 
+    lines = _g.close(lines)
+    _g.open("identity_folding", lines)
     # Pass 6: Pure identity & zero-offset constant folding (`reg + 0ULL`, self-assignments)
     zero_off_re = re.compile(r"\b(rsp|rbp|rdi|rsi|rdx|rcx|rbx|rax|r[89]|r1[0-5])\s*\+\s*(?:0ULL|static_cast<uint64_t>\(0LL\))(?=[,)])")
     self_assign_re = re.compile(r"^\s*(rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|r[89]|r1[0-5])\s*=\s*\1;\s*$")
@@ -402,6 +496,8 @@ def deobfuscate_function_cpp(
         folded_lines.append(new_ln)
     lines = folded_lines
 
+    lines = _g.close(lines)
+    _g.open("condition_fusion", lines)
     # Pass 9: Flag-block condition fusion (`test`/`cmp` block immediately before `if (fl_...)`) with soundness proof
     # Verify both taken & fallthrough exits overwrite all 5 flags or return before reading any `fl_*`.
     _fl_any_re = re.compile(r"\bfl_(?:cf|zf|sf|of|pf)\b")
@@ -547,6 +643,8 @@ def deobfuscate_function_cpp(
         fi += 1
     lines = fused_lines
 
+    lines = _g.close(lines)
+    _g.open("do_while_loops", lines)
     # Pass 10b: `do-while` loop structuring (`L_loop:; <body 1..24 lines> if (cond) goto L_loop;`)
     label_refs = _recompute_label_refs(lines)
     if_goto_simple_re = re.compile(r"^(\s*)if\s*\((.+)\)\s*goto\s+(L_[0-9a-fA-F]+);\s*$")
@@ -601,6 +699,8 @@ def deobfuscate_function_cpp(
         li += 1
     lines = loop_lines
 
+    lines = _g.close(lines)
+    _g.open("cast_cleanup", lines)
     # Pass 10c: Redundant casts, hex offset formatting, and double-paren cleanup
     cast_rd_re = re.compile(r"\bstatic_cast<(u?int(?:8|16|32|64)_t|float|double)>\((svm::rd<\1>\([^)]+\))\)")
     cast_u64_reg_re = re.compile(r"\bstatic_cast<uint64_t>\((r(?:ax|bx|cx|dx|si|di|bp|sp|[89]|1[0-5]))\)")
@@ -624,6 +724,7 @@ def deobfuscate_function_cpp(
         clean10_lines.append(ln)
     lines = clean10_lines
 
+    lines = _g.close(lines)
     # Pass 8 & Pass 3: Elide unused stack frames (`stk[]`/`rsp`/`a_stk*`) and unused local YMM/flags/regs
     hdr_idx = 0
     hdr_ret_type = "uint64_t"
@@ -644,6 +745,7 @@ def deobfuscate_function_cpp(
                 body_start = idx + 1
                 break
 
+    _g.open("stack_frame_elision", (lines, body_start))
     # Pass 8: Unused stack frame elision when `stk` and `rsp` are never needed after replacing pure `svm::rd<uint64_t>(rsp + ...)` tail-call forwards
     if body_start > 0:
         hdr_sig_text = "\n".join(lines[:body_start])
@@ -693,6 +795,8 @@ def deobfuscate_function_cpp(
                 body_start = len(new_pre)
                 lines = new_pre + cand_body
 
+    lines, body_start = _g.close((lines, body_start))
+    _g.open("unused_locals", lines)
     rest_text = "\n".join(lines[body_start:])
 
     unused_flags = {f for f in _FLAG_NAMES if not re.search(rf"\b{f}\b", rest_text)}
@@ -752,6 +856,8 @@ def deobfuscate_function_cpp(
         pruned_lines.append(ln)
     lines = pruned_lines
 
+    lines = _g.close(lines)
+    _g.open("musttail", lines)
     # Pass 11: SVM_MUSTTAIL on matching-signature indirect tail calls & inline symbolic callee comments
     if body_start > 0:
         hdr_sig_full = " ".join(lines[hdr_idx:body_start])
@@ -793,6 +899,8 @@ def deobfuscate_function_cpp(
         p11_lines.append(ln)
     lines = p11_lines
 
+    lines = _g.close(lines)
+    _g.open("symbol_comments", lines)
     # Pass 1 & 7: Prepend recovered class/method symbol & struct layout comments + inline field annotations
     if va is not None and sym_map and va in sym_map:
         rec = sym_map[va]
@@ -821,6 +929,7 @@ def deobfuscate_function_cpp(
             out_lines.append(ln)
         lines = out_lines
 
+    lines = _g.close(lines)
     stats["lines_after"] = len(lines)
     return "\n".join(lines) + "\n", stats
 
@@ -836,122 +945,144 @@ def _is_real_definition(lines: list[str], start: int) -> bool:
     return False
 
 
+_FUNC_STATS = (
+    "dead_flags_removed", "unused_locals_pruned", "fallthrough_gotos_removed", "dead_labels_removed", "structured_ifs",
+    "structured_if_else", "structured_loops", "fused_conditions", "stack_frames_elided", "musttail_annotated",
+    "folded_identities", "lines_before", "lines_after",
+)
+_DIV8_ASM = (
+    ('__asm__("divb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");', "_ax = svm::udiv8(_ax, _dv);"),
+    ('__asm__("idivb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");',
+     "_ax = svm::sdiv8(static_cast<int16_t>(_ax), static_cast<int8_t>(_dv));"),
+)
+
+
+def _div8(ln: str) -> str:
+    for a, b in _DIV8_ASM:
+        if a in ln:
+            ln = ln.replace(a, b)
+    return ln
+
+
+def shard_function_spans(lines: list[str]) -> list[tuple[int, int, int]]:
+    """(va, first line, last line) of each svm_va_X definition in a shard, as deobfuscate_shard_cpp splits them."""
+    spans = []
+    i, n = 0, len(lines)
+    while i < n:
+        m = _FUNC_HDR_RE.match(lines[i])
+        if m and _is_real_definition(lines, i):
+            j = i + 1
+            while j < n and not lines[j].startswith("}"):
+                j += 1
+            if j < n:
+                spans.append((int(m.group(2), 16), i, j))
+                i = j + 1
+                continue
+        i += 1
+    return spans
+
+
 def deobfuscate_shard_cpp(
     shard_text: str,
     sym_map: dict[int, dict[str, Any]] | None = None,
     struct_layouts: dict[str, list[dict[str, Any]]] | None = None,
     direct_callee_map: dict[int, tuple[str, str, int]] | None = None,
+    disabled_by_va: dict[int, frozenset[str]] | None = None,
+    applied_by_va: dict[int, list[str]] | None = None,
 ) -> tuple[str, dict[str, int]]:
-    """Apply deobfuscate_function_cpp across every function in a multi-function shard .cpp file."""
-    agg = {
-        "dead_flags_removed": 0,
-        "unused_locals_pruned": 0,
-        "fallthrough_gotos_removed": 0,
-        "dead_labels_removed": 0,
-        "structured_ifs": 0,
-        "structured_if_else": 0,
-        "structured_loops": 0,
-        "fused_conditions": 0,
-        "stack_frames_elided": 0,
-        "musttail_annotated": 0,
-        "folded_identities": 0,
-        "direct_callees_fused": 0,
-        "lines_before": 0,
-        "lines_after": 0,
-        "functions_processed": 0,
-    }
+    """Apply the passes to every function in a multi-function shard .cpp file.
+
+    `disabled_by_va`: passes to skip per function (ALL_PASSES leaves a function exactly as lifted).
+    `applied_by_va`: if given, receives each function's passes that changed its text."""
+    disabled_by_va = disabled_by_va or {}
+    agg = {k: 0 for k in _FUNC_STATS}
+    agg["direct_callees_fused"] = 0
+    agg["functions_processed"] = 0
     lines = shard_text.splitlines()
-    # Optional Pass 12: Direct C++ callee fusion (`__svm_va_<hex>` -> `svm_va_<hex>` / `svm_pic_<hex>`) when signatures match
+    spans = shard_function_spans(lines)
+
+    # Direct C++ callee fusion: which declared callees may be renamed (never conflicting with a definition here).
+    fuse_vas: dict[int, str] = {}
+    _t = _T.try_get_target()
+    rt2_names = tuple(f"__svm_va_{v:08x}(" for v in (_t.returns_twice_vas if _t else ()))
     if direct_callee_map:
-        # Check defined signatures in this shard so we never create a conflicting redeclaration in the same TU
         in_shard_sigs: dict[int, tuple[str, int]] = {}
-        si = 0
-        while si < len(lines):
-            mh = _FUNC_HDR_RE.match(lines[si])
-            if mh and _is_real_definition(lines, si):
-                f_rt, f_va = mh.group(1), int(mh.group(2), 16)
-                sj = si
-                while sj < len(lines) and "{" not in lines[sj]:
-                    sj += 1
-                hdr_join = " ".join(lines[si : sj + 1])
-                p0, p1 = hdr_join.find("("), hdr_join.find(")", hdr_join.find("(") + 1) if "(" in hdr_join else -1
-                n_a = len([a for a in hdr_join[p0 + 1 : p1].split(",") if a.strip()]) if (p0 != -1 and p1 > p0 and hdr_join[p0 + 1 : p1].strip() != "void") else 0
-                in_shard_sigs[f_va] = (f_rt, n_a)
-            si += 1
-
-        fuse_vas: dict[int, str] = {}
-        setjmp_patched = False
-        _t = _T.try_get_target()
-        rt2_names = tuple(f"__svm_va_{va:08x}(" for va in (_t.returns_twice_vas if _t else ()))
-        for li, ln in enumerate(lines):
-            if rt2_names and any(n in ln for n in rt2_names) and "returns_twice" not in ln and ln.lstrip().startswith('extern "C"') and ln.rstrip().endswith(";"):
-                lines[li] = ln.rstrip()[:-1] + " __attribute__((returns_twice));"
-                setjmp_patched = True
-            md = _EXTERN_CALLEE_DECL_RE.match(lines[li])
-            if md:
-                d_rt, d_va, d_args = md.group(1), int(md.group(2), 16), md.group(3).strip()
-                d_na = len([a for a in d_args.split(",") if a.strip()]) if d_args and d_args != "void" else 0
-                tgt = direct_callee_map.get(d_va)
-                if tgt is not None:
-                    t_sym, t_rt, t_na = tgt
-                    if d_rt == t_rt and d_na == t_na:
-                        if d_va not in in_shard_sigs or (in_shard_sigs[d_va] == (t_rt, t_na) and t_sym == f"svm_va_{d_va:08x}"):
-                            fuse_vas[d_va] = t_sym
-        _ = setjmp_patched
-        if fuse_vas:
-            fused_pat = re.compile(r"\b__svm_va_(" + "|".join(f"{v:08x}" for v in sorted(fuse_vas)) + r")\b")
-            new_lines: list[str] = []
-            for ln in lines:
-                ln2, n_rep = fused_pat.subn(lambda m: fuse_vas[int(m.group(1), 16)], ln)
-                agg["direct_callees_fused"] += n_rep
-                new_lines.append(ln2)
-            lines = new_lines
-
-    for li, ln in enumerate(lines):
-        if '__asm__("divb %[d]"' in ln:
-            lines[li] = ln.replace('__asm__("divb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");', "_ax = svm::udiv8(_ax, _dv);")
-        elif '__asm__("idivb %[d]"' in ln:
-            lines[li] = ln.replace(
-                '__asm__("idivb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");',
-                "_ax = svm::sdiv8(static_cast<int16_t>(_ax), static_cast<int8_t>(_dv));",
-            )
-
-    n = len(lines)
-    out_lines: list[str] = []
-    i = 0
-    while i < n:
-        ln = lines[i]
-        m = _FUNC_HDR_RE.match(ln)
-        if m and _is_real_definition(lines, i):
-            fva = int(m.group(2), 16)
-            j = i + 1
-            while j < n and not lines[j].startswith("}"):
-                j += 1
-            if j < n:
-                fn_src = "\n".join(lines[i : j + 1]) + "\n"
-                deob_fn, st = deobfuscate_function_cpp(fn_src, va=fva, sym_map=sym_map, struct_layouts=struct_layouts)
-                out_lines.extend(deob_fn.splitlines())
-                for k in (
-                    "dead_flags_removed",
-                    "unused_locals_pruned",
-                    "fallthrough_gotos_removed",
-                    "dead_labels_removed",
-                    "structured_ifs",
-                    "structured_if_else",
-                    "structured_loops",
-                    "fused_conditions",
-                    "stack_frames_elided",
-                    "musttail_annotated",
-                    "folded_identities",
-                    "lines_before",
-                    "lines_after",
-                ):
-                    agg[k] += st[k]
-                agg["functions_processed"] += 1
-                i = j + 1
+        for f_va, si, _ej in spans:
+            sj = si
+            while sj < len(lines) and "{" not in lines[sj]:
+                sj += 1
+            hdr_join = " ".join(lines[si : sj + 1])
+            p0 = hdr_join.find("(")
+            p1 = hdr_join.find(")", p0 + 1) if p0 != -1 else -1
+            args = hdr_join[p0 + 1 : p1].strip() if (p0 != -1 and p1 > p0) else ""
+            in_shard_sigs[f_va] = (_FUNC_HDR_RE.match(lines[si]).group(1), len([a for a in args.split(",") if a.strip()]) if args and args != "void" else 0)
+        for ln in lines:
+            md = _EXTERN_CALLEE_DECL_RE.match(ln)
+            if not md:
                 continue
-        out_lines.append(ln)
+            d_rt, d_va, d_args = md.group(1), int(md.group(2), 16), md.group(3).strip()
+            d_na = len([a for a in d_args.split(",") if a.strip()]) if d_args and d_args != "void" else 0
+            tgt = direct_callee_map.get(d_va)
+            if tgt is not None:
+                t_sym, t_rt, t_na = tgt
+                if d_rt == t_rt and d_na == t_na:
+                    if d_va not in in_shard_sigs or (in_shard_sigs[d_va] == (t_rt, t_na) and t_sym == f"svm_va_{d_va:08x}"):
+                        fuse_vas[d_va] = t_sym
+    fused_pat = re.compile(r"\b__svm_va_(" + "|".join(f"{v:08x}" for v in sorted(fuse_vas)) + r")\b") if fuse_vas else None
+
+    def fuse(text: str) -> tuple[str, int]:
+        if fused_pat is None:
+            return text, 0
+        return fused_pat.subn(lambda m: fuse_vas[int(m.group(1), 16)], text)
+
+    out_lines: list[str] = []
+    orig_decl_at: dict[int, tuple[int, str]] = {}  # fused callee -> (index in out_lines, original declaration)
+    span_at = {si: (va, ej) for va, si, ej in spans}
+    i = 0
+    while i < len(lines):
+        if i in span_at:
+            fva, j = span_at[i]
+            dis = disabled_by_va.get(fva, frozenset())
+            fn_src = "\n".join(lines[i : j + 1]) + "\n"
+            app: list[str] = []
+            if "direct_callee_fusion" not in dis:
+                fn_src, n_rep = fuse(fn_src)
+                agg["direct_callees_fused"] += n_rep
+                if n_rep:
+                    app.append("direct_callee_fusion")
+            if "div8_helpers" not in dis:
+                d8 = "\n".join(_div8(x) for x in fn_src.split("\n"))
+                if d8 != fn_src:
+                    app.append("div8_helpers")
+                fn_src = d8
+            deob_fn, st = deobfuscate_function_cpp(fn_src, va=fva, sym_map=sym_map, struct_layouts=struct_layouts,
+                                                   disabled=dis, applied=app)
+            if applied_by_va is not None:
+                applied_by_va[fva] = app
+            out_lines.extend(deob_fn.splitlines())
+            for k in _FUNC_STATS:
+                agg[k] += st[k]
+            agg["functions_processed"] += 1
+            i = j + 1
+            continue
+        ln = lines[i]
+        if rt2_names and any(nm in ln for nm in rt2_names) and "returns_twice" not in ln and ln.lstrip().startswith('extern "C"') and ln.rstrip().endswith(";"):
+            ln = ln.rstrip()[:-1] + " __attribute__((returns_twice));"
+        md = _EXTERN_CALLEE_DECL_RE.match(ln)
+        if md and int(md.group(2), 16) in fuse_vas:
+            orig_decl_at[int(md.group(2), 16)] = (len(out_lines), ln)
+        ln, n_rep = fuse(ln)
+        agg["direct_callees_fused"] += n_rep
+        out_lines.append(_div8(ln))
         i += 1
+
+    # A function that kept a `__svm_va_X` call (fusion disabled for it) still needs X's original declaration.
+    if orig_decl_at:
+        body = "\n".join(out_lines)
+        keep = {va for va in orig_decl_at if f"__svm_va_{va:08x}(" in body.replace(orig_decl_at[va][1], "")}
+        for va in sorted(keep, key=lambda v: -orig_decl_at[v][0]):
+            idx, decl = orig_decl_at[va]
+            out_lines.insert(idx + 1, decl)
     return "\n".join(out_lines) + ("\n" if shard_text.endswith("\n") or out_lines else ""), agg
 
 

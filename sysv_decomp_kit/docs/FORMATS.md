@@ -107,8 +107,42 @@ Written by `sysvmatch.fuse` after every run and read by the next one:
 - `overrides`: the admission report.
 - `objects`: per object, the SHA-256 of its source text and its flags. An object whose entry matches is not
   rebuilt; `rebuilt_objects` counts the ones that were.
+- `deobfuscation`: `tier` (`off`, `obj` or `diff`); `pass`, `fail` and `unproven` counts; `by_evidence` (evidence
+  kind to count); `quarantined` (pass name to the number of functions it was disabled for); `functions`, the
+  verdicts that are not a clean pass.
+- `abi_risks`: `functions`, `kinds` (reason prefix to count) and `by_function` (VA to reasons): definitions whose
+  return type disagrees with the ABI index (`abi_ret:<kind>!=<type>`) or with a call site's declaration
+  (`caller_ret:[<declared>]!=<type>`). `--strict-abi` fails when it is not empty.
 
 `link_args.rsp` holds one `-Wl,--defsym=__svm_va_X=svm_va_X` per called function that has a body.
+
+## De-obfuscation verdicts (`deobf_verdicts.json`)
+
+Written next to the build output by `fuse --deobfuscate` (`build_host/`) and `build_corpus` (its build directory),
+and read by the next run, so a rebuild checks only changed bodies. Each key is a SHA-256 over the pass set and its
+versions, the check tier, the raw function unit and one de-obfuscated variant of it; each value is that check's
+result:
+
+| Field | Meaning |
+|---|---|
+| `status` | `pass`, `fail` (the variant behaved differently from the raw body) or `unproven` (no evidence either way) |
+| `evidence` | for `pass`: `obj_identical` (raw and variant compile to the same code, relocations normalized) or `diff_sysv` (differential execution) |
+| `reason` | for `fail` and `unproven`: why |
+
+A function whose full pass set fails is checked again with passes added one at a time, in pipeline order, keeping
+each that still passes; the rest are quarantined for that function. With no passing variant the raw body ships.
+The per-function outcome (`status`, `evidence`, `quarantined`, `applied` passes) is in the fusion manifest's
+`deobfuscation.functions`. `build_corpus` adds `deobf_verify`, `deobf_pass`, `deobf_fail`, `deobf_unproven`,
+`deobf_quarantined` and `deobf_not_shipped` to its corpus report.
+
+## ABI signatures (`abi_signatures.json`)
+
+Written by `sysvmatch.abi_index`. `sigs` maps a function VA (`0x...`) to its non-default facts: `r`, the return
+kind (`xmm`, `xmm2` or `i128`; a function not listed returns in `rax`), `in_s`/`out_s` (stack argument slots
+beyond four) and `lock`. The kind comes from the function's own returns, the registers its callers read after the
+call, and, for a function that tail-calls or returns a call's result, its callee's kind. With the file present the
+lifter uses it for every definition and call site, so they agree; `complete_abi_risks.json` and the fusion
+manifest's `abi_risks` list what still disagrees.
 
 ## Verification ledger (`verification_ledger` table, `verified_ledger.json`)
 

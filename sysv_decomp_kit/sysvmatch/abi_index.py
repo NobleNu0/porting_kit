@@ -186,6 +186,7 @@ def analyze_binary(max_funcs: int = 0) -> dict[str, Any]:
     lock_funcs: set[int] = set()
     caller_reads_by_tgt: dict[int, set[str]] = collections.defaultdict(set)
     tail_edges: list[tuple[int, int]] = []  # caller -> tail callee
+    passthrough: dict[int, set[int]] = collections.defaultdict(set)  # returns what these callees return
 
     t0 = time.time()
     for fi, (va, end_va, sz) in enumerate(rows):
@@ -209,6 +210,7 @@ def analyze_binary(max_funcs: int = 0) -> dict[str, Any]:
         push_bytes = 0
         sub_bytes = 0
         in_prologue = True
+        prologue_pushed: set[str] = set()  # a pop of one of these before ret restores the entry value
 
         for idx, ins in enumerate(insns):
             mn = ins.mnemonic
@@ -219,6 +221,8 @@ def analyze_binary(max_funcs: int = 0) -> dict[str, Any]:
             if in_prologue and idx < 16:
                 if mn == "push":
                     push_bytes += 8
+                    if ops and ops[0].type == X86_OP_REG:
+                        prologue_pushed.add(ins.reg_name(ops[0].reg))
                 elif mn == "sub" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_RSP and ops[1].type == X86_OP_IMM:
                     sub_bytes += int(ops[1].imm)
                     in_prologue = False
@@ -277,14 +281,21 @@ def analyze_binary(max_funcs: int = 0) -> dict[str, Any]:
                 tgt = ops[0].imm
                 if not (va <= tgt < end_va) and tgt in func_set:
                     tail_edges.append((va, tgt))
+                    passthrough[va].add(tgt)
             elif mn == "ret":
                 # Backward walk up to 12 insns in the tail block to see explicitly prepared return regs
                 w_before_ret: set[str] = set()
                 for k in range(idx - 1, max(-1, idx - 14), -1):
                     pi = insns[k]
                     pm = pi.mnemonic
+                    if pm == "call" and pi.operands and pi.operands[0].type == X86_OP_IMM and pi.operands[0].imm in func_set \
+                            and not w_before_ret & {"rax", "eax", "xmm0", "rdx"}:
+                        passthrough[va].add(pi.operands[0].imm)  # `call f; ...; ret`: returns what f returns
                     if pm in ("call", "jmp", "ret") or pm in _COND_JCC:
                         break
+                    if pm == "pop" and pi.operands and pi.operands[0].type == X86_OP_REG \
+                            and pi.reg_name(pi.operands[0].reg) in prologue_pushed:
+                        continue  # restores the value pushed at entry (stack alignment, callee-saved), not a result
                     _, wrs, _ = _regs_read_written(pi)
                     # Ignore cdq/cqo/mul/div side-writes if followed by idiv/imul? Keep simple: check reg dst
                     if pm not in ("div", "idiv", "cdq", "cqo"):
@@ -304,23 +315,41 @@ def analyze_binary(max_funcs: int = 0) -> dict[str, Any]:
         if caller in caller_reads_by_tgt:
             caller_reads_by_tgt[tail_tgt].update(caller_reads_by_tgt[caller])
 
+    def own_kind(va: int) -> str | None:
+        """The kind from this function's own returns and its callers' reads; None when neither says anything."""
+        creads = caller_reads_by_tgt.get(va, set())
+        cwrites = callee_ret_writes.get(va, set())
+        if "xmm1" in creads and "xmm0" in cwrites and "xmm1" in cwrites:
+            return "xmm2"
+        if ("xmm0" in creads and "rax" not in creads and ("xmm0" in cwrites or not cwrites)) or (
+            "xmm0" in cwrites and "rax" not in cwrites and "rax" not in creads
+        ):
+            return "xmm"
+        if "rdx" in creads and "rdx" in cwrites:
+            return "i128"
+        if cwrites & {"rax", "eax", "ax", "al"} or creads & {"rax", "eax"}:
+            return "i64"
+        return None
+
+    # One kind per function: its own evidence, else the kind of the callees it returns through (tail jumps and
+    # `call f; ret`), so a forwarding function and its target agree.
+    kind: dict[int, str | None] = {va: own_kind(va) for va, _, _ in rows}
+    for _ in range(8):
+        changed = False
+        for va, tgts in passthrough.items():
+            if kind.get(va) is not None:
+                continue
+            got = {kind.get(t) for t in tgts} - {None}
+            if len(got) == 1:
+                kind[va] = got.pop()
+                changed = True
+        if not changed:
+            break
+
     funcs_out: dict[str, dict[str, Any]] = {}
     counts = collections.Counter()
     for va, _, _ in rows:
-        creads = caller_reads_by_tgt.get(va, set())
-        cwrites = callee_ret_writes.get(va, set())
-
-        # Determine unified SysV ABI C++ return kind
-        if "xmm1" in creads and "xmm0" in cwrites and "xmm1" in cwrites:
-            rk = "xmm2"
-        elif ("xmm0" in creads and "rax" not in creads and ("xmm0" in cwrites or not cwrites)) or (
-            "xmm0" in cwrites and "rax" not in cwrites and "rax" not in creads
-        ):
-            rk = "xmm"
-        elif "rdx" in creads and "rdx" in cwrites:
-            rk = "i128"
-        else:
-            rk = "i64"
+        rk = kind.get(va) or "i64"
 
         in_s = in_stk_max.get(va, 0)
         out_s = out_stk_max.get(va, 0)

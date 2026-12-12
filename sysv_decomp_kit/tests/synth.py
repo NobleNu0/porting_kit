@@ -295,3 +295,33 @@ SVM_REWRITE({init}, bag_init)
 SVM_REWRITE({push}, bag_push)
 SVM_REWRITE({mean}, bag_mean)
 """
+
+
+# Every lifted return kind, each with direct callers, a tail caller and a caller that reads only part of it.
+ABI_C = r"""
+#include <stdint.h>
+#define API __attribute__((noinline, visibility("default")))
+
+typedef struct { double a, b; } Pair;
+typedef struct { uint64_t lo, hi; } U128;
+
+API double scale(double x, double k) { return x * k; }
+API double use_scale(double x) { return scale(x, 2.0) + 1.0; }
+API double tail_scale(double x) { return scale(x, 3.0); }
+
+API float halve(float x) { return x * 0.5f; }
+API double use_halve(double x) { return (double)(halve((float)x) + halve((float)x * 3.0f)); }
+
+API Pair pair_of(double x) { Pair p = { x + 1.0, x * 2.0 }; return p; }
+API double pair_sum(double x) { Pair p = pair_of(x); return p.a * 3.0 + p.b; }
+
+API U128 wide_mul(uint64_t a, uint64_t b) {
+    unsigned __int128 r = (unsigned __int128)a * b;
+    U128 o = { (uint64_t)r, (uint64_t)(r >> 64) };
+    return o;
+}
+API uint64_t wide_hi(uint64_t a, uint64_t b) { return wide_mul(a, b).hi ^ (wide_mul(b, 3).lo << 1); }
+
+API uint64_t plain(uint64_t a) { return a * 5 + 1; }
+API uint64_t use_plain(uint64_t a) { return plain(a) + plain(a + 1); }
+"""
