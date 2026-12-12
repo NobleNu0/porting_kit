@@ -5,6 +5,7 @@ import copy
 import os
 import re
 import sys
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +29,7 @@ from sysvmatch.seeding import (
     spawn_kill_boost_cases,
     spawn_nearby_cases,
 )
+from sysvmatch import traces as _traces
 from sysvmatch.lifter import LiftResult, lift_function
 from sysvmatch.smt_prover import prove_smt_bin_equiv
 from sysvmatch.target import get_target
@@ -1023,6 +1025,7 @@ class VerifyOutcome:
     reason: str
     lift_tier: str = ""
     cpp_code: str = ""
+    recorded_passed: int = 0  # recorded inputs (sysvmatch.traces) that ran clean and matched
 
 
 def verify_single_function(
@@ -1035,11 +1038,14 @@ def verify_single_function(
     min_kill: float = 0.85,
     candidate: Candidate | None = None,
     tier: str = "diff_sysv",
+    recorded: bool = True,
 ) -> VerifyOutcome:
     """Differential verification of `va` against the original bytes.
 
     Without `candidate` the candidate is the function's own lifted body (tier `diff_sysv`). With one, it is that
-    object (linked verification, parity), checked with the same cases, mocks and mutation gate, under `tier`."""
+    object (linked verification, parity), checked with the same cases, mocks and mutation gate, under `tier`.
+    With `recorded`, inputs recorded by a `fuse --record` host (sysvmatch.traces) run first, beside the synthesized
+    cases."""
     sym = f"cand_{va:08x}"
     lr = lift_function(va, code, symbol=sym, elf_bytes=elf_bytes, va_to_off_fn=_elf_va_to_off)
     if not lr.ok:
@@ -1191,6 +1197,11 @@ def verify_single_function(
                 fault_reasons.append(f"orig_{orig_st}")
         return None
 
+    rec_cases = _traces.recorded_cases(va, heap_base, K_IMAGE_BASE) if recorded else []
+    fail_out = _run_batch(rec_cases)
+    if fail_out is not None:
+        return dataclasses.replace(fail_out, reason=fail_out.reason + " (recorded input)")
+    recorded_passed = len(passing_cases)
     fail_out = _run_batch(cases)
     if fail_out is not None:
         return fail_out
@@ -1360,7 +1371,7 @@ def verify_single_function(
             va=va, size=len(code), size_bucket=size_bucket, subsystem=subsystem,
             lifted=True, compiled=True, verified=False, tier="unverified",
             kill_rate=kill_rate, cases_run=cases_run,
-            reason=f"low_kill:{kill_rate:.2f}", lift_tier=lr.tier_tag,
+            reason=f"low_kill:{kill_rate:.2f}", lift_tier=lr.tier_tag, recorded_passed=recorded_passed,
         )
 
     return VerifyOutcome(
@@ -1368,4 +1379,5 @@ def verify_single_function(
         lifted=True, compiled=True, verified=True, tier=tier,
         kill_rate=kill_rate, cases_run=cases_run, reason="ok",
         lift_tier=lr.tier_tag, cpp_code=candidate.source if candidate is not None else lr.cpp_code,
+        recorded_passed=recorded_passed,
     )

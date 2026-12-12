@@ -198,6 +198,18 @@ Synthesized seeds reach leaf logic well and object-heavy logic badly. Recorded i
 - Traces come from a real run of a target, so they stay in the project's work tree and never in this
   repository.
 
+**Status: done** (`fuse --record`, `runtime/include/svm_trace.hpp`, `sysvmatch.traces`). A recording build renames
+each recorded body and its direct callees' bodies to `svm_body_X` behind a wrapper that owns `svm_va_X`, so every
+way of calling it is recorded. Records carry arguments, two levels of pointer snapshots (`this` sized from
+`struct_layouts` when known), the return value and the direct calls. `verify_single_function`, and so parity, runs
+every recorded case of the function before the synthesized ones; parity reports `recorded_cases`.
+`tests/test_recorded_inputs.py` records a driver filling a Bag on its own stack, replays the records in the sandbox
+with the original's answers, and shows recorded inputs failing a rewrite that synthesized cases do not catch.
+
+Not covered: memory reached only through globals, or more than two pointers away, is not snapshotted; a record
+holds the callees' real results, but replay mocks the calls, so only a leaf replays to the recorded `ret`, and
+nothing compares the two outside the test. Linux hosts only.
+
 ### Exit criteria
 
 - A synthetic ELF with a small "class" (initializer, two methods, one helper) is rewritten as natural
@@ -206,7 +218,7 @@ Synthesized seeds reach leaf logic well and object-heavy logic badly. Recorded i
 - Hybrid and `--complete` builds of the synthetic corpus both link the rewritten body.
 
 **Met** by `tests/test_rewrite_parity.py`: a `Bag` class, its natural C++ rewrite and an absorbed `clamp`, with
-both build modes going through `sysvmatch.fuse`. 1.7 is still open.
+both build modes going through `sysvmatch.fuse`. 1.7 is done too (`tests/test_recorded_inputs.py`).
 
 ---
 

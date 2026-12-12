@@ -122,7 +122,7 @@ def rewrite_candidate(va: int, body: _ov.OverrideBody, group: _ov.RewriteGroup |
 
 
 def check_parity(va: int, body: _ov.OverrideBody, group: _ov.RewriteGroup | None, sb,
-                 min_kill: float = 0.85) -> VerifyOutcome:
+                 min_kill: float = 0.85, recorded: bool = True) -> VerifyOutcome:
     t = _T.get_target()
     conn = sqlite3.connect(f"file:{_T.db_path()}?mode=ro", uri=True)
     row = conn.execute("SELECT size, size_bucket, subsystem FROM functions WHERE va = ?", (va,)).fetchone()
@@ -131,7 +131,7 @@ def check_parity(va: int, body: _ov.OverrideBody, group: _ov.RewriteGroup | None
         raise KeyError(f"0x{va:08x} is not indexed")
     size, bucket, subsystem = row
     return verify_single_function(va, t.read(va, size) or b"", bucket, subsystem, t.elf_bytes, sb, min_kill=min_kill,
-                                  candidate=rewrite_candidate(va, body, group), tier="parity")
+                                  candidate=rewrite_candidate(va, body, group), tier="parity", recorded=recorded)
 
 
 def report_item(out: VerifyOutcome, body: _ov.OverrideBody, func_name: str) -> dict:
@@ -139,7 +139,7 @@ def report_item(out: VerifyOutcome, body: _ov.OverrideBody, func_name: str) -> d
         "va": f"0x{out.va:08x}", "func_name": func_name, "status": "pass" if out.verified else "fail",
         "tier": "parity", "evidence": "parity", "body_kind": "rewritten", "reference": "original",
         "rewrite_group": body.group, "src_file": str(body.file), "kill_rate": out.kill_rate,
-        "test_count": out.cases_run, "reason": out.reason,
+        "test_count": out.cases_run, "recorded_cases": out.recorded_passed, "reason": out.reason,
     }
 
 

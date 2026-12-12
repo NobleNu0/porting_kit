@@ -113,6 +113,8 @@ Written by `sysvmatch.fuse` after every run and read by the next one:
 - `abi_risks`: `functions`, `kinds` (reason prefix to count) and `by_function` (VA to reasons): definitions whose
   return type disagrees with the ABI index (`abi_ret:<kind>!=<type>`) or with a call site's declaration
   (`caller_ret:[<declared>]!=<type>`). `--strict-abi` fails when it is not empty.
+- `record`: `functions` (recorded with `--record`), `noted` (their direct callees, wrapped so a record lists the
+  calls it made) and `dir` (the build's default trace directory).
 
 `link_args.rsp` holds one `-Wl,--defsym=__svm_va_X=svm_va_X` per called function that has a body.
 
@@ -153,6 +155,28 @@ Roles: `vtable_slot` (a virtual function, named `Class::vfunc_<slot>` for the cl
 complete and deleting destructors), `ctor` (stores its class's vtable through `this`), `thunk` (a secondary-vtable
 entry), `string_hint` (named by a `__PRETTY_FUNCTION__`-style string), `symbol` (a name the image still has).
 Sources: `rtti`, `rtti+string`, `vtable_store`, `string`, `symtab`.
+
+## Recorded inputs (`traces/<group>/<va>.jsonl`)
+
+Written by a host built with `sysvmatch.fuse --record VA` (`runtime/include/svm_trace.hpp`), one JSON object per
+line for each call of a recorded function, at most `$SVM_TRACE_LIMIT` (default 256) per function. Traces come from
+running a real target, so they live in that target's work tree, never in this repository. `$SVM_TRACE_DIR` picks
+the directory at run time; verification reads every group under `<work>/traces/`.
+
+| Key | Value |
+|---|---|
+| `va` | the function (`0x...`) |
+| `image_base` | where the recording host mapped the guest image |
+| `regs` | `rdi` to `r9` on entry (`0x...`) |
+| `stack` | the stack argument slots on entry |
+| `xmm` | `xmm0` to `xmm7` on entry, 16 bytes each in hex |
+| `mem` | snapshots `{addr, hex}` of what the integer arguments point to, and of what 8-byte-aligned words in those snapshots point to (two levels, at most 16 snapshots; 64 bytes each, or `this`'s size from `struct_layouts`). Snapshots may overlap |
+| `ret` | `{kind: "i64", rax}`, `{kind: "xmm", xmm0}`, `{kind: "i128", rax, rdx}`, `{kind: "xmm2", xmm0, xmm1}` or `{kind: "void"}` |
+| `calls` | the wrapped functions the call entered directly, in order |
+
+Native function pointers in `regs`, `stack` and `mem` are written as the guest addresses they stand for
+(`image_base + VA`). `sysvmatch.traces` turns a record into a sandbox case: snapshots move into the sandbox heap,
+and every aligned word that pointed into a snapshot or into the recording host's image is rewritten to match.
 
 ## ABI signatures (`abi_signatures.json`)
 

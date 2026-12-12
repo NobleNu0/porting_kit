@@ -257,6 +257,17 @@ API int64_t bag_mean(const Bag* b) { return b->count ? b->total / b->count : 0; 
 API int64_t unrelated(int64_t a, int64_t b) { return a * 3 - b; }
 """
 
+# The class with a driver that builds a Bag on its own stack: a recorded call carries real object state.
+REC_C = CLASS_C + r"""
+API int64_t run_bag(int64_t n, int64_t seed, int64_t cap) {
+    int64_t storage[64];
+    Bag b;
+    bag_init(&b, storage, (int32_t)(cap > 64 ? 64 : cap));
+    for (int64_t i = 0; i < n; ++i) bag_push(&b, seed * i - 7);
+    return bag_mean(&b) * 1000 + b.count;
+}
+"""
+
 # The same class rewritten as natural C++ behind SVM_REWRITE adapters. {init}, {push}, {mean}: 8-digit hex VAs.
 BAG_REWRITE = r"""#include "svm_rewrite.hpp"
 
