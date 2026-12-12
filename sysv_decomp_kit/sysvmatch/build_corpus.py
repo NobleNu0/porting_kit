@@ -16,6 +16,7 @@ are passed relative to the target work_dir, so a Windows clang driven from WSL w
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -24,8 +25,12 @@ import struct
 import subprocess
 import time
 from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RSP
@@ -1029,7 +1034,1126 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
     return stats, rem_callees, sorted(used_fp), verdicts, cache_updates
 
 
-def main() -> None:
+# ---- stages ------------------------------------------------------------------------------------------------------
+# main() runs these in order: collect, scan, dispatch, supersede, pic, deobfuscate, bridges, report, exports,
+# compile, link. Each takes what earlier stages produced and returns a value; a StageLog records each stage's counts
+# and the content hash of every file it wrote in <build>/build_manifest.json.
+
+class StageLog:
+    """Per-stage record of a build (<build>/build_manifest.json): counts, the files a stage wrote with their
+    SHA-256, and seconds. Everything but `seconds` depends only on the inputs, so two builds of the same inputs
+    have equal manifests apart from timing."""
+
+    def __init__(self, path: Path | None, base: Path) -> None:
+        self.path = path
+        self.base = base
+        self.stages: list[dict[str, Any]] = []
+
+    @contextmanager
+    def stage(self, name: str) -> Iterator[dict[str, Any]]:
+        rec: dict[str, Any] = {"name": name, "counts": {}, "outputs": {}}
+        t = time.time()
+        try:
+            yield rec
+        finally:
+            rec["seconds"] = round(time.time() - t, 3)
+            self.stages.append(rec)
+            self.flush()
+
+    def wrote(self, rec: dict[str, Any], *paths: Path) -> None:
+        for p in paths:
+            if p.exists():
+                try:
+                    key = os.path.relpath(p, self.base).replace(os.sep, "/")
+                except ValueError:  # another drive
+                    key = str(p)
+                rec["outputs"][key] = hashlib.sha256(p.read_bytes()).hexdigest()
+
+    def flush(self) -> None:
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps({"version": 1, "stages": self.stages}, indent=1) + "\n", encoding="utf-8")
+
+
+def write_if_changed(path: Path, text: str) -> bool:
+    """Writes `text` unless the file already holds it (its mtime then stays, so its object is not rebuilt)."""
+    if path.exists() and path.read_text("utf-8", errors="replace") == text:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
+@dataclass
+class BuildContext:
+    args: argparse.Namespace
+    out_dir: Path  # <work>/build_win, build_complete, or build_arm64
+    obj_dir: Path
+    pch: Path
+    runtime_hook_vas: frozenset[int]  # never bypassed by a direct jump
+    portable_bridges: bool
+    log: StageLog
+    t0: float = field(default_factory=time.time)
+
+    @property
+    def deobf_run(self) -> bool:
+        """De-obfuscate in this build (x86-64, whole corpus); otherwise earlier de-obfuscated shards may be reused."""
+        return bool(self.args.deobfuscate and self.args.arch == "x86_64" and self.args.shard_limit <= 0)
+
+
+@dataclass
+class Collected:
+    shards: list[Path]  # admitted overrides first, then shards in shadowing order
+    pic_dups: list[Path]
+    override_adm: Any  # overrides.Admission
+    excluded_vas: set[int]
+
+
+def stage_collect(ctx: BuildContext, excluded_vas: set[int]) -> Collected:
+    """Shards in shadowing order, with manifest-listed override bodies (re-lifts, rewrites) first so their
+    definition wins; SVM_REWRITE lines expanded into explicit adapters; absorbed group members excluded."""
+    args = ctx.args
+    shards, pic_dups = collect_shards(include_complete=args.complete)
+    override_adm = _overrides.admit_from_disk(shards_root(), _T.db_path(), complete=args.complete,
+                                              allow_unproven_groups=args.allow_unproven_groups)
+    protos = _overrides.manifest_protos(override_adm.admitted)
+    expanded_dir = ctx.out_dir / "overrides_expanded" / OVERRIDES_DIR  # keeps the dir name the passes skip
+    override_files: list[Path] = []
+    for i, fp in enumerate(override_adm.files):
+        txt = fp.read_text("utf-8", errors="replace")
+        exp = _overrides.expand_rewrites(txt, protos)
+        if exp != txt:
+            fp = expanded_dir / f"{i:03d}_{fp.name}"
+            write_if_changed(fp, exp)
+        override_files.append(fp)
+    shards = override_files + shards
+    for ob, why in override_adm.rejected:
+        print(f"[win-dll] override 0x{ob.va:08x} ({ob.file.name}) not admitted: {why}", flush=True)
+    # Absorbed functions of admitted rewrite groups leave the corpus; nothing outside the group may reach them.
+    from sysvmatch.indexer import relative_relocs
+
+    _overrides.enforce_closed_groups(override_adm, shards + pic_dups, relative_relocs(_T.get_target()))
+    excluded_vas = excluded_vas | override_adm.absorbed
+    if not shards:
+        raise RuntimeError("No verified C++20 shards found")
+    return Collected(shards, pic_dups, override_adm, excluded_vas)
+
+
+_DEF_LINE_RE = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+(svm_va_([0-9a-fA-F]{8}))\s*\(')
+_CALL_VA_RE = re.compile(r"__svm_va_([0-9a-fA-F]{8})\(")
+_FWD_RSP_RE = re.compile(r"svm::rd<uint64_t>\(rsp \+ (\d+)ULL\)")
+_MUSTTAIL_RE = re.compile(r"^(\s*)return\s+reinterpret_cast<([^(]+)\(\s*(?:SVM_SYSV_ABI\s+)?\*\)\(([^)]*)\)>\((.+?)\)\(([^;]*)\);\s*$")
+_EXT_DECL_RE = re.compile(
+    r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+__svm_va_([0-9a-fA-F]{8})\s*\(([^)]*)\)',
+    re.MULTILINE,
+)
+
+
+@dataclass
+class ShardScan:
+    """What the gates need to know about each defined function (the first definition of a VA wins)."""
+    defined: list[tuple[int, str, str, int]] = field(default_factory=list)  # (va, return type, symbol, n_args)
+    referenced_callees: set[int] = field(default_factory=set)
+    expected_ret_types: dict[int, set[str]] = field(default_factory=dict)  # callee -> what its callers read
+    switch_count_by_va: dict[int, int] = field(default_factory=dict)
+    musttail_safe_vas: set[int] = field(default_factory=set)
+    indir_tail_vas: set[int] = field(default_factory=set)
+    max_fwd_rsp_by_va: dict[int, int] = field(default_factory=dict)
+    bridge_decl_sigs: dict[int, tuple[str, int]] = field(default_factory=dict)  # callee -> (return type, n_args)
+    clobber_callers: set[int] = field(default_factory=set)
+    atomic_vas: set[int] = field(default_factory=set)
+
+
+def scan_shards(shards: list[Path]) -> ShardScan:
+    sc = ShardScan()
+    seen_def_vas: set[int] = set()
+    has_good_indir_tail: set[int] = set()
+    has_bad_indir_tail: set[int] = set()
+    shard_texts: list[tuple[list[str], list[tuple[int, int, dict[str, int]]]]] = []
+    for sp in shards:
+        txt = sp.read_text("utf-8", errors="replace")
+        file_callee_ret: dict[int, str] = {}
+        for exp_rt, hex_va in CALLEE_RE.findall(txt):
+            cva = int(hex_va, 16)
+            sc.referenced_callees.add(cva)
+            file_callee_ret[cva] = exp_rt
+        for m_ex in _EXT_DECL_RE.finditer(txt):
+            e_rt, e_va, e_args = m_ex.group(1), int(m_ex.group(2), 16), m_ex.group(3).strip()
+            e_na = len([a for a in e_args.split(",") if a.strip()]) if (e_args and e_args != "void") else 0
+            sc.bridge_decl_sigs.setdefault(e_va, (e_rt, e_na))
+        lines = txt.splitlines()
+        nlines = len(lines)
+        best_spans: list[tuple[int, int, dict[str, int]]] = []
+        idx = 0
+        while idx < nlines:
+            ln = lines[idx]
+            m_d = _DEF_LINE_RE.match(ln)
+            if not (m_d and _is_real_definition(lines, idx)):
+                idx += 1
+                continue
+            ret_type, sym, hex_va = m_d.group(1), m_d.group(2), m_d.group(3)
+            hdr_end = idx
+            while hdr_end + 1 < nlines and "{" not in lines[hdr_end]:
+                hdr_end += 1
+            hdr_join = " ".join(lines[idx : hdr_end + 1])
+            p0 = hdr_join.find("(")
+            p1 = hdr_join.find(")", p0 + 1) if p0 != -1 else -1
+            arg_slice = hdr_join[p0 + 1 : p1].strip() if (p0 != -1 and p1 > p0) else ""
+            n_args = len([a for a in arg_slice.split(",") if a.strip()]) if (arg_slice and arg_slice != "void") else 0
+            cur_va = int(hex_va, 16)
+
+            if ln.rstrip().endswith("}"):
+                fn_end = idx
+            else:
+                fn_end = hdr_end
+                while fn_end + 1 < nlines and not lines[fn_end].startswith("}"):
+                    fn_end += 1
+
+            if cur_va not in seen_def_vas:
+                seen_def_vas.add(cur_va)
+                sc.defined.append((cur_va, ret_type, sym, n_args))
+                lbl_map: dict[str, int] = {}
+                for k in range(idx + 1, fn_end + 1):
+                    lm = _LBL_LINE_RE.match(lines[k])
+                    if lm:
+                        lbl_map[lm.group(1)] = k
+                best_spans.append((idx, fn_end, lbl_map))
+                for k in range(idx + 1, fn_end + 1):
+                    fln = lines[k]
+                    if "switch (" in fln and "- svm::va(0)" in fln:
+                        sc.switch_count_by_va[cur_va] = sc.switch_count_by_va.get(cur_va, 0) + 1
+                    if "return reinterpret_cast<" in fln:
+                        mmt = _MUSTTAIL_RE.match(fln)
+                        if mmt:
+                            t_ret = mmt.group(2).strip()
+                            t_args = [a for a in mmt.group(3).split(",") if a.strip()]
+                            tgt_e = mmt.group(4)
+                            if (
+                                t_ret == ret_type
+                                and len(t_args) == n_args
+                                and "__svm_va_" not in tgt_e
+                                and "stk[" not in fln
+                                and "&stk" not in fln
+                            ):
+                                has_good_indir_tail.add(cur_va)
+                            else:
+                                has_bad_indir_tail.add(cur_va)
+                        else:
+                            has_bad_indir_tail.add(cur_va)
+                    for m_c in _CALL_VA_RE.finditer(fln):
+                        cva = int(m_c.group(1), 16)
+                        exp_rt = file_callee_ret.get(cva)
+                        if not exp_rt:
+                            continue
+                        fst = fln.strip()
+                        if fst.startswith("return ") or fst.startswith("if ("):
+                            sc.expected_ret_types.setdefault(cva, set()).add(exp_rt)
+                        elif exp_rt == "svm::Ret128":
+                            rdx_used = _reg_read_after_cfg(
+                                lines, fn_end, k, lbl_map, "rdx", check_return=True, max_steps=400,
+                            )
+                            rax_used = _reg_read_after_cfg(
+                                lines, fn_end, k, lbl_map, "rax", check_return=True, max_steps=400,
+                            )
+                            if rdx_used:
+                                sc.expected_ret_types.setdefault(cva, set()).add("svm::Ret128")
+                            elif rax_used:
+                                sc.expected_ret_types.setdefault(cva, set()).add("uint64_t")
+                            else:
+                                sc.expected_ret_types.setdefault(cva, set()).add("void")
+                        elif exp_rt == "uint64_t":
+                            rax_used = _reg_read_after_cfg(
+                                lines, fn_end, k, lbl_map, "rax", check_return=True, max_steps=400,
+                            )
+                            sc.expected_ret_types.setdefault(cva, set()).add("uint64_t" if rax_used else "void")
+                        else:
+                            sc.expected_ret_types.setdefault(cva, set()).add(exp_rt)
+                    if "__svm_va_" in fln or "reinterpret_cast<" in fln or f" {cur_va:08x}(" in fln or f"svm_va_{cur_va:08x}(" in fln:
+                        for m_rsp in _FWD_RSP_RE.finditer(fln):
+                            off_rsp = int(m_rsp.group(1))
+                            if off_rsp > sc.max_fwd_rsp_by_va.get(cur_va, 32):
+                                sc.max_fwd_rsp_by_va[cur_va] = off_rsp
+            idx = fn_end + 1
+        shard_texts.append((lines, best_spans))
+
+    sc.musttail_safe_vas = has_good_indir_tail - has_bad_indir_tail
+    sc.indir_tail_vas = has_good_indir_tail | has_bad_indir_tail
+
+    # Return-type ABI clobbers, by intra-procedural CFG liveness
+    ret128_callees = {cva for cva, rts in sc.expected_ret_types.items() if "svm::Ret128" in rts or "svm::RetXmm2" in rts}
+    xmm_callees = {cva for cva, rts in sc.expected_ret_types.items() if "__m128" in rts}
+    clobber_callers = sc.clobber_callers
+    for lines, best_spans in shard_texts:
+        for fn_start, fn_end, lbl_map in best_spans:
+            m_d = _DEF_LINE_RE.match(lines[fn_start])
+            if not m_d:
+                continue
+            cur_va = int(m_d.group(3), 16)
+            for idx in range(fn_start + 1, fn_end + 1):
+                ln = lines[idx]
+                if "svm::atomic_" in ln:
+                    sc.atomic_vas.add(cur_va)
+                if cur_va in clobber_callers:
+                    continue
+                is_indir = "reinterpret_cast<" in ln
+                if ("__svm_va_" in ln or is_indir) and "rdx = 0ULL;" in ln:
+                    m_c = _CALL_VA_RE.search(ln)
+                    if is_indir or (m_c and int(m_c.group(1), 16) in ret128_callees):
+                        if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "rdx", check_return=False, max_steps=100):
+                            clobber_callers.add(cur_va)
+                            continue
+                if ("__svm_va_" in ln or is_indir) and "rax =" in ln and "ymm[0] = svm::Ymm{};" in ln:
+                    m_c = _CALL_VA_RE.search(ln)
+                    if is_indir or (m_c and int(m_c.group(1), 16) in xmm_callees):
+                        if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "ymm0", check_return=False, max_steps=100):
+                            clobber_callers.add(cur_va)
+                            continue
+                if ("__svm_va_" in ln or is_indir) and "rax = 0ULL;" in ln:
+                    if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "rax", check_return=False, max_steps=100):
+                        clobber_callers.add(cur_va)
+                        continue
+                if "for (int _zi = 1; _zi < 16; ++_zi) ymm[_zi] = svm::Ymm{};" in ln:
+                    if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "ymm1", check_return=False, max_steps=41):
+                        clobber_callers.add(cur_va)
+    return sc
+
+
+@dataclass
+class PicSet:
+    """Canonical bodies of byte-identical PIC functions and the VAs that alias them."""
+    bodies: dict[str, str] = field(default_factory=dict)
+    ret: dict[str, str] = field(default_factory=dict)  # body -> its return type
+    aliases: list[tuple[int, str]] = field(default_factory=list)
+    musttail_safe: set[str] = field(default_factory=set)
+    atomic: set[str] = field(default_factory=set)
+
+
+def collect_pic(pic_dups: list[Path]) -> PicSet:
+    """Canonical PIC stubs and aliases, by brace matching (ELF `__attribute__((alias))` is not used on COFF)."""
+    ps = PicSet()
+    for pp in pic_dups:
+        ptxt = pp.read_text("utf-8", errors="replace")
+        for m in PIC_START_RE.finditer(ptxt):
+            p_rt, psym = m.group(1), m.group(2)
+            if psym not in ps.bodies:
+                start = m.start()
+                brace_pos = ptxt.find("{", m.end())
+                if brace_pos != -1:
+                    depth = 0
+                    end_pos = brace_pos
+                    for pos in range(brace_pos, len(ptxt)):
+                        ch = ptxt[pos]
+                        if ch == "{":
+                            depth += 1
+                        elif ch == "}":
+                            depth -= 1
+                            if depth == 0:
+                                end_pos = pos + 1
+                                break
+                    body = ptxt[start:end_pos]
+                    if "SVM_SYSV_ABI" not in body.split("{", 1)[0]:
+                        body = body.replace(f'extern "C" {p_rt} ', f'extern "C" SVM_SYSV_ABI {p_rt} ', 1)
+                    if "svm::atomic_" in body:
+                        ps.atomic.add(psym)
+                    p_hdr_line = body.split("{", 1)[0]
+                    hp0, hp1 = p_hdr_line.find("("), p_hdr_line.rfind(")")
+                    h_slice = p_hdr_line[hp0 + 1 : hp1].strip() if (hp0 != -1 and hp1 > hp0) else ""
+                    h_na = len([a for a in h_slice.split(",") if a.strip()]) if (h_slice and h_slice != "void") else 0
+                    p_lines = body.splitlines()
+                    mt_ok = False
+                    mt_bad = False
+                    new_p_lines: list[str] = []
+                    for pln in p_lines:
+                        if "return reinterpret_cast<" in pln:
+                            mmt = _MUSTTAIL_RE.match(pln)
+                            if mmt:
+                                t_ret = mmt.group(2).strip()
+                                t_args = [a for a in mmt.group(3).split(",") if a.strip()]
+                                tgt_e = mmt.group(4)
+                                if t_ret == p_rt and len(t_args) == h_na and "__svm_va_" not in tgt_e and "stk[" not in pln and "&stk" not in pln:
+                                    mt_ok = True
+                                    if "SVM_MUSTTAIL" not in pln:
+                                        pln = f"{mmt.group(1)}SVM_MUSTTAIL {pln.lstrip()}"
+                                else:
+                                    mt_bad = True
+                            else:
+                                mt_bad = True
+                        new_p_lines.append(pln)
+                    if mt_ok and not mt_bad:
+                        ps.musttail_safe.add(psym)
+                        body = "\n".join(new_p_lines)
+                    ps.bodies[psym] = body
+                    ps.ret[psym] = p_rt
+        for hex_va, target_sym in PIC_ALIAS_RE.findall(ptxt):
+            ps.aliases.append((int(hex_va, 16), target_sym))
+    return ps
+
+
+@dataclass
+class Dispatch:
+    """The dispatch table and what the gates decided."""
+    table_entries: list[tuple[int, int, int, str]] = field(default_factory=list)  # (va, size, flags, symbol)
+    def_sig_by_va: dict[int, tuple[str, str, int]] = field(default_factory=dict)  # va -> (symbol, ret, n_args)
+    complete_risks: dict[int, list[str]] = field(default_factory=dict)  # --complete: gates admitted anyway
+    counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def sym_by_va(self) -> dict[int, str]:
+        return {va: sym for va, _sz, _fl, sym in self.table_entries}
+
+
+def _n_params(header: str) -> int:
+    p0, p1 = header.find("("), header.rfind(")")
+    s = header[p0 + 1 : p1].strip() if (p0 != -1 and p1 > p0) else ""
+    return len([a for a in s.split(",") if a.strip()]) if (s and s != "void") else 0
+
+
+def stage_dispatch(ctx: BuildContext, sc: ShardScan, ps: PicSet, excluded_vas: set[int]) -> Dispatch:
+    """Per-function patch-safety and ABI gates. A hybrid build drops what fails one; --complete admits every
+    lifted function (standalone never patches original .text) and records each gate as an ABI risk."""
+    args = ctx.args
+    runtime_hook_vas = ctx.runtime_hook_vas
+    conn = sqlite3.connect(f"file:{_T.db_path()}?mode=ro", uri=True)
+    func_sizes = dict(conn.execute("SELECT va, size FROM functions").fetchall())
+    conn.close()
+    orig_img = _T.elf_path().read_bytes()  # original image bytes (read-only input)
+    e_phoff = struct.unpack_from("<Q", orig_img, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", orig_img, 54)
+    phdrs = [struct.unpack_from("<IIQQQQQQ", orig_img, e_phoff + i * e_phentsize) for i in range(e_phnum)]
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    md.detail = True
+
+    abi_ret_by_va: dict[int, str] = {}
+    abi_sigs_path = _T.get_target().abi_signatures
+    if abi_sigs_path is not None and abi_sigs_path.exists():
+        try:
+            abi_doc = json.loads(abi_sigs_path.read_text(encoding="utf-8"))
+            for k, v in abi_doc.get("sigs", {}).items():
+                rk = v.get("r", "i64")
+                if rk != "i64":
+                    abi_ret_by_va[int(k, 16)] = rk
+        except Exception as exc:
+            print(f"[win-dll] WARN: could not load {abi_sigs_path}: {exc}", flush=True)
+
+    def abi_ret_compatible(va: int, ret_type: str) -> bool:
+        return _abi_check.index_compatible(abi_ret_by_va.get(va, "i64"), ret_type)
+
+    caller_ret_compatible = _abi_check.caller_compatible
+    d = Dispatch()
+    cnt = dict.fromkeys(("abi_mismatch_filtered", "small_direct", "atomic_lock_kept", "switch_only_kept",
+                         "indirect_tail_kept"), 0)
+    seen_vas: set[int] = set()
+    complete_risks = d.complete_risks
+
+    def gate(va: int, reason: str) -> bool:
+        """True = reject (hybrid). In --complete, record the risk and admit."""
+        if args.complete:
+            complete_risks.setdefault(va, []).append(reason)
+            return False
+        return True
+
+    def admissible(va: int, ret_type: str) -> tuple[int, int] | None:
+        """(size, file offset) of a function the ABI gates admit, else None."""
+        seen_vas.add(va)
+        if va in excluded_vas or (va in runtime_hook_vas and not args.complete):
+            return None
+        if va in sc.clobber_callers and gate(va, "clobber_caller"):
+            return None
+        if not abi_ret_compatible(va, ret_type):
+            cnt["abi_mismatch_filtered"] += 1
+            if gate(va, f"abi_ret:{abi_ret_by_va.get(va)}!={ret_type}"):
+                return None
+        exp_set = sc.expected_ret_types.get(va)
+        if not caller_ret_compatible(ret_type, exp_set) and gate(va, f"caller_ret:{sorted(exp_set or [])}!={ret_type}"):
+            return None
+        sz = func_sizes.get(va, 0)
+        off = va_to_file_offset(phdrs, va)
+        if sz < 1 or off is None or off + sz > len(orig_img):
+            return None
+        return sz, off
+
+    def admit(va: int, sz: int, patch_ok: bool, sym: str, ret_type: str, n_args: int,
+              is_atom: bool, sw_cnt: int, is_mt: bool) -> None:
+        if not (patch_ok or args.complete):
+            return
+        flags = 0 if (sz >= 5 and patch_ok and va not in complete_risks) else 1
+        cnt["small_direct"] += bool(flags)
+        cnt["atomic_lock_kept"] += is_atom
+        cnt["switch_only_kept"] += sw_cnt > 0
+        cnt["indirect_tail_kept"] += is_mt
+        d.table_entries.append((va, sz, flags, sym))
+        d.def_sig_by_va[va] = (sym, ret_type, n_args)
+
+    for va, ret_type, sym, n_args in sc.defined:
+        if va in seen_vas:
+            continue
+        loc = admissible(va, ret_type)
+        if loc is None:
+            continue
+        sz, off = loc
+        is_atom = va in sc.atomic_vas
+        is_mt = va in sc.musttail_safe_vas
+        sw_cnt = 0 if va in sc.indir_tail_vas else sc.switch_count_by_va.get(va, 0)
+        patch_ok = check_patch_safe(
+            md, orig_img[off : off + sz], va, sz, ret_type,
+            allow_atomic_lock=is_atom, switch_jmp_count=sw_cnt,
+            allow_musttail_indirect=is_mt,
+            n_stk=max(4, n_args - 14), max_fwd_rsp_off=sc.max_fwd_rsp_by_va.get(va, 32),
+        )
+        admit(va, sz, patch_ok, sym, ret_type, n_args, is_atom, sw_cnt, is_mt)
+
+    for va, psym in ps.aliases:
+        if va in seen_vas or psym not in ps.bodies:
+            continue
+        p_rt = ps.ret.get(psym, "uint64_t")
+        loc = admissible(va, p_rt)
+        if loc is None:
+            continue
+        sz, off = loc
+        is_atom = psym in ps.atomic
+        is_mt = psym in ps.musttail_safe
+        p_na = _n_params(ps.bodies[psym].split("{", 1)[0])
+        patch_ok = check_patch_safe(
+            md, orig_img[off : off + sz], va, sz, p_rt,
+            allow_atomic_lock=is_atom,
+            allow_musttail_indirect=is_mt,
+            n_stk=max(4, p_na - 14),
+        )
+        admit(va, sz, patch_ok, psym, p_rt, p_na, is_atom, 0, is_mt)
+
+    d.table_entries.sort(key=lambda t: t[0])
+    d.counts = cnt
+    if args.strict_abi and args.complete and complete_risks:
+        risk_path = write_risk_ledger(complete_risks)
+        kinds = risk_kinds(complete_risks)
+        raise SystemExit(f"--strict-abi: {len(complete_risks)} functions in the ABI risk ledger ({kinds}); see {risk_path}")
+    return d
+
+
+def risk_kinds(complete_risks: dict[int, list[str]]) -> dict[str, int]:
+    kinds: dict[str, int] = {}
+    for rs in complete_risks.values():
+        for r in rs:
+            k = r.split(":", 1)[0]
+            kinds[k] = kinds.get(k, 0) + 1
+    return kinds
+
+
+def write_risk_ledger(complete_risks: dict[int, list[str]]) -> Path:
+    risk_path = _T.reports_dir() / "complete_abi_risks.json"
+    risk_path.parent.mkdir(parents=True, exist_ok=True)
+    risk_path.write_text(json.dumps(
+        {f"0x{va:08x}": rs for va, rs in sorted(complete_risks.items())}, indent=0) + "\n", encoding="utf-8")
+    return risk_path
+
+
+@dataclass
+class Supersede:
+    vas: frozenset[int]  # bodies an admitted override (or, in --complete, complete_overrides/) replaces
+    def_nstk: dict[int, int]  # --complete: stack arity of each definition, for widening older call sites
+    codeptr_vas: frozenset[int]  # --complete: function addresses rewritten to native pointers
+
+
+def stage_supersede(ctx: BuildContext, col: Collected, d: Dispatch) -> Supersede:
+    """Admitted override bodies (and, in --complete, complete_overrides/) replace same-VA bodies elsewhere: the
+    stale copies are stripped during de-obfuscation, or into <build>/decomp_stripped/ without it. In --complete,
+    callers lifted before their callee's stack arity was known get widened call sites."""
+    args = ctx.args
+    superseded_vas: frozenset[int] = col.override_adm.vas
+    if args.complete:
+        superseded_vas |= frozenset().union(*(
+            shard_defined_vas(sp.read_text("utf-8", errors="replace")) for sp in col.shards
+            if sp.parent.name == COMPLETE_OVERRIDE_DIR
+        ))
+    if superseded_vas:
+        print(f"[win-dll] overrides: {len(superseded_vas)} bodies supersede earlier copies "
+              f"({len(col.override_adm.unproven)} admitted without evidence)", flush=True)
+    def_nstk: dict[int, int] = (
+        {va: n - 14 for va, (_s, _r, n) in d.def_sig_by_va.items() if n - 14 > 4} if args.complete else {}
+    )
+    codeptr_vas: frozenset[int] = frozenset(d.sym_by_va) if args.complete else frozenset()
+    return Supersede(superseded_vas, def_nstk, codeptr_vas)
+
+
+@dataclass
+class TextStats:
+    """What the text passes over the corpus add up: call sites widened, code pointers used."""
+    arity_widened: int = 0
+    arity_skipped: int = 0
+    codeptr_used: set[int] = field(default_factory=set)
+
+
+def stage_pic(ctx: BuildContext, ps: PicSet, sup: Supersede, ts: TextStats) -> tuple[Path, str]:
+    """The COFF-compatible canonical PIC file."""
+    pic_text = "\n".join(sorted(ps.bodies.values())) + "\n"
+    if sup.def_nstk:
+        pic_text, _pw, _ps = reconcile_call_arity(pic_text, sup.def_nstk)
+        ts.arity_widened += _pw
+        ts.arity_skipped += _ps
+    if sup.codeptr_vas:
+        pic_text, pic_fp = rewrite_code_ptrs(pic_text, sup.codeptr_vas)
+        ts.codeptr_used |= pic_fp
+    pic_cpp = ctx.out_dir / "decomp_pic_canon.cpp"
+    write_if_changed(pic_cpp, pic_text)
+    return pic_cpp, pic_text
+
+
+_CORPUS_STATS = (
+    "functions_processed", "dead_flags_removed", "unused_locals_pruned", "fallthrough_gotos_removed",
+    "dead_labels_removed", "structured_ifs", "structured_if_else", "structured_loops", "fused_conditions",
+    "stack_frames_elided", "musttail_annotated", "folded_identities", "direct_callees_fused", "lines_before",
+    "lines_after",
+)
+
+
+@dataclass
+class DeobfResult:
+    compile_shards: list[Path]
+    bridge_callees: set[int]
+    corpus_agg: dict[str, Any] | None = None  # None when this build did not de-obfuscate
+    t_start: float = 0.0
+
+    @property
+    def fused_callees(self) -> int:
+        return self.corpus_agg["direct_callees_fused"] if self.corpus_agg else 0
+
+
+def stage_deobfuscate(ctx: BuildContext, col: Collected, sc: ShardScan, d: Dispatch, sup: Supersede,
+                      pic_text: str, ts: TextStats) -> DeobfResult:
+    """Equivalence-checked de-obfuscation into <build>/decomp_deobf/ (fuses direct C++ callees too). Without it,
+    earlier de-obfuscated shards are reused when all exist, else the raw shards (minus superseded bodies) build."""
+    args = ctx.args
+    shards = col.shards
+    runtime_hook_vas = ctx.runtime_hook_vas
+    superseded_vas = sup.vas
+    res = DeobfResult(shards, set(sc.referenced_callees))
+    if ctx.deobf_run:
+        res.t_start = time.time()
+        DEOBF_DIR.mkdir(parents=True, exist_ok=True)
+        # Direct callee map for the workers (no runtime hooks, no mismatched signatures)
+        write_if_changed(DIRECT_CALLEE_MAP_PATH, json.dumps(
+            {str(k): list(v) for k, v in d.def_sig_by_va.items() if k not in runtime_hook_vas}))
+        # Parameter summaries for direct callees only: a runtime hook may replace a body with code that reads more.
+        from sysvmatch.deobfuscate import callee_summaries, typed_summaries
+
+        summaries_path = ctx.out_dir / "callee_summaries.json"
+
+        def built_text(sp: Path) -> str:  # as the workers see it: an override supersedes the stale definition
+            txt = sp.read_text("utf-8", errors="replace")
+            if superseded_vas and sp.parent.name not in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
+                txt = strip_superseded_defs(txt, frozenset(superseded_vas))[0]
+            return txt
+
+        texts = [built_text(sp) for sp in shards]
+        summ = typed_summaries(texts, callee_summaries(texts, only=[k for k in d.def_sig_by_va if k not in runtime_hook_vas]))
+        write_if_changed(summaries_path, json.dumps(
+            {f"0x{k:x}": dict(sorted(v.items())) for k, v in sorted(summ.items())}) + "\n")
+        deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
+        tasks = [(str(sp), str(dp), args.rebuild) for sp, dp in zip(shards, deobf_paths)]
+        corpus_agg: dict[str, Any] = {"shards_processed": len(shards), **dict.fromkeys(_CORPUS_STATS, 0)}
+        res.bridge_callees = {int(hva, 16) for _rt, hva in CALLEE_RE.findall(pic_text)}
+        verdict_cache_path = ctx.out_dir / "deobf_verdicts.json"
+        verdict_cache = json.loads(verdict_cache_path.read_text("utf-8")) if verdict_cache_path.exists() else {}
+        all_verdicts: list[dict] = []
+        with ProcessPoolExecutor(
+            max_workers=min(12, os.cpu_count() or 8), initializer=_init_deobf_worker,
+            initargs=(str(DIRECT_CALLEE_MAP_PATH), sorted(sup.codeptr_vas) or None, sorted(superseded_vas) or None,
+                      sup.def_nstk or None, args.deobf_verify, str(verdict_cache_path), str(summaries_path)),
+        ) as dex:
+            for st, rem_callees, used_fp, verdicts, cache_updates in dex.map(_deobfuscate_shard_task, tasks, chunksize=8):
+                all_verdicts += verdicts
+                verdict_cache.update(cache_updates)
+                ts.arity_widened += st.get("arity_widened", 0)
+                ts.arity_skipped += st.get("arity_skipped", 0)
+                res.bridge_callees.update(rem_callees)
+                ts.codeptr_used.update(used_fp)
+                for k in _CORPUS_STATS:
+                    corpus_agg[k] += st[k]
+        res.compile_shards = deobf_paths
+        if args.deobf_verify != "none":
+            write_if_changed(verdict_cache_path, json.dumps(verdict_cache, indent=0, sort_keys=True) + "\n")
+            n_by = {s: sum(1 for v in all_verdicts if v["status"] == s) for s in ("pass", "fail", "unproven")}
+            quarantined: dict[str, int] = {}
+            for v in all_verdicts:
+                if v["status"] == "pass":
+                    for q in v["quarantined"]:
+                        quarantined[q] = quarantined.get(q, 0) + 1
+            corpus_agg["deobf_verify"] = args.deobf_verify
+            corpus_agg["deobf_pass"], corpus_agg["deobf_fail"], corpus_agg["deobf_unproven"] = (
+                n_by["pass"], n_by["fail"], n_by["unproven"])
+            corpus_agg["deobf_quarantined"] = quarantined
+            corpus_agg["deobf_not_shipped"] = [v for v in all_verdicts if v["status"] != "pass"][:500]
+        else:
+            corpus_agg["deobf_verify"] = "none"
+            corpus_agg["deobf_pass"] = corpus_agg["deobf_fail"] = 0
+            corpus_agg["deobf_unproven"] = corpus_agg["functions_processed"]
+        res.corpus_agg = corpus_agg
+    elif args.deobfuscate and DEOBF_DIR.exists():
+        deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
+        if all(dp.exists() for dp in deobf_paths):
+            res.bridge_callees = {int(hva, 16) for _rt, hva in CALLEE_RE.findall(pic_text)}
+            for dp in deobf_paths:
+                res.bridge_callees.update(int(hva, 16) for _rt, hva in CALLEE_RE.findall(dp.read_text("utf-8", errors="replace")))
+            res.compile_shards = deobf_paths
+    if superseded_vas and res.compile_shards is shards:
+        res.compile_shards = strip_superseded_into(shards, superseded_vas, ctx.out_dir / "decomp_stripped")
+    return res
+
+
+def bridge_text(callees: Iterable[int], sym_by_va: dict[int, str], def_sig_by_va: dict[int, tuple[str, str, int]],
+                decl_sigs: dict[int, tuple[str, int]], plt_map: dict[int, int], n_plt: int,
+                runtime_hook_vas: frozenset[int], portable: bool, arch: str, complete: bool
+                ) -> tuple[str, dict[str, int], list[int]]:
+    """The `__svm_va_X` bridge of each called VA: a direct jump to the corpus body, a runtime-hook slot, a PLT slot,
+    or the original image (--complete: a trap that names the missing function). x86-64 assembly, or pure C++20
+    SVM_MUSTTAIL thunks when `portable`. Returns the text, the count of each kind and the VAs left unresolved."""
+    bridge_lines = ["    .text"]
+    pbridge_decls: list[str] = [
+        '#include "svm_runtime.hpp"',
+        "",
+        f"extern \"C\" void* g_svm_plt_dispatch[{n_plt}];",
+        f"extern \"C\" void* g_svm_hook_dispatch[{len(_NATIVE_HOOK_RVAS)}];",
+        "",
+    ]
+    pbridge_fwd_seen: set[str] = set()
+    pbridge_defs: list[str] = []
+    cnt = dict.fromkeys(("direct", "plt_direct", "hook_direct", "orig"), 0)
+    missing_guest_vas: list[int] = []
+    for cva in sorted(callees):
+        name = f"__svm_va_{cva:08x}"
+        direct_sym = sym_by_va.get(cva)
+        if portable:
+            if direct_sym is not None and cva in def_sig_by_va:
+                _, br_rt, br_na = def_sig_by_va[cva]
+            else:
+                br_rt, br_na = decl_sigs.get(cva, ("uint64_t", 18))
+            br_nstk = max(4, br_na - 14)
+            param_names = ["a0", "a1", "a2", "a3", "a4", "a5"] + [f"s{si}" for si in range(br_nstk)] + [f"x{xi}" for xi in range(8)]
+            param_types = ["uint64_t"] * (6 + br_nstk) + ["__m128"] * 8
+            sig_params = ", ".join(f"{pt} {pn}" for pt, pn in zip(param_types, param_names))
+            fn_ptr_t = f"{br_rt} (SVM_SYSV_ABI *)({', '.join(param_types)})"
+            call_args = ", ".join(param_names)
+            head = f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{'
+            if direct_sym is not None and cva not in runtime_hook_vas:
+                cnt["direct"] += 1
+                if direct_sym not in pbridge_fwd_seen:
+                    pbridge_fwd_seen.add(direct_sym)
+                    pbridge_decls.append(f'extern "C" SVM_SYSV_ABI {br_rt} {direct_sym}({", ".join(param_types)});')
+                pbridge_defs.extend([head, f"    SVM_MUSTTAIL return {direct_sym}({call_args});", "}"])
+            elif cva in _NATIVE_HOOK_IDX:
+                cnt["hook_direct"] += 1
+                pbridge_defs.extend([head, f"    SVM_MUSTTAIL return reinterpret_cast<{fn_ptr_t}>"
+                                     f"(g_svm_hook_dispatch[{_NATIVE_HOOK_IDX[cva]}])({call_args});", "}"])
+            elif cva in plt_map:
+                cnt["plt_direct"] += 1
+                pbridge_defs.extend([head, f"    SVM_MUSTTAIL return reinterpret_cast<{fn_ptr_t}>"
+                                     f"(g_svm_plt_dispatch[{plt_map[cva]}])({call_args});", "}"])
+            else:
+                cnt["orig"] += 1
+                if arch == "arm64":
+                    void_all = " ".join(f"(void){pn};" for pn in param_names)
+                    pbridge_defs.extend([head, f"    {void_all}",
+                                         f"    svm_lift_fault(4u, 0x{cva:08x}ULL, 0);  // SVM_FAULT_MISSING_FN", "}"])
+                else:
+                    pbridge_defs.extend([head, f"    SVM_MUSTTAIL return reinterpret_cast<{fn_ptr_t}>"
+                                         f"(0x{IMAGE_BASE + cva:x}ULL)({call_args});", "}"])
+            continue
+        bridge_lines.extend([f"    .globl {name}", f"{name}:"])
+        if direct_sym is not None and cva not in runtime_hook_vas:
+            cnt["direct"] += 1
+            bridge_lines.append(f"    jmp {direct_sym}")
+        elif cva in _NATIVE_HOOK_IDX:
+            cnt["hook_direct"] += 1
+            bridge_lines.append(f"    jmp *g_svm_hook_dispatch+{_NATIVE_HOOK_IDX[cva] * 8}(%rip)")
+        elif cva in plt_map:
+            cnt["plt_direct"] += 1
+            bridge_lines.append(f"    jmp *g_svm_plt_dispatch+{plt_map[cva] * 8}(%rip)")
+        else:
+            cnt["orig"] += 1
+            missing_guest_vas.append(cva)
+            if complete:
+                # No original .text in standalone: report which guest function has no C++20 body, then abort.
+                bridge_lines.extend([f"    movl $0x{cva:x}, %edi", "    jmp svm_missing_guest_fn"])
+            else:
+                bridge_lines.extend([f"    movabs $0x{IMAGE_BASE + cva:x}, %r11", "    jmp *%r11"])
+    if portable:
+        return "\n".join(pbridge_decls + [""] + pbridge_defs) + "\n", cnt, missing_guest_vas
+    return "\n".join(bridge_lines) + "\n", cnt, missing_guest_vas
+
+
+@dataclass
+class Bridges:
+    path: Path  # decomp_bridge.S, or decomp_bridge_portable.cpp
+    counts: dict[str, int]
+    missing_guest_vas: list[int]
+    n_plt: int
+
+
+def stage_bridges(ctx: BuildContext, sc: ShardScan, d: Dispatch, de: DeobfResult) -> Bridges:
+    plt_map = load_plt_map()
+    n_plt = max(1, (max(plt_map.values()) + 1) if plt_map else 1)
+    text, cnt, missing = bridge_text(de.bridge_callees, d.sym_by_va, d.def_sig_by_va, sc.bridge_decl_sigs, plt_map,
+                                     n_plt, ctx.runtime_hook_vas, ctx.portable_bridges, ctx.args.arch,
+                                     ctx.args.complete)
+    path = ctx.out_dir / ("decomp_bridge_portable.cpp" if ctx.portable_bridges else "decomp_bridge.S")
+    write_if_changed(path, text)
+    return Bridges(path, cnt, missing, n_plt)
+
+
+def stage_report(ctx: BuildContext, col: Collected, d: Dispatch, sup: Supersede, de: DeobfResult, br: Bridges,
+                 ts: TextStats, overrides_report: dict) -> None:
+    """The corpus report (CORPUS_DEOBF_REPORT) of a de-obfuscating build; --strict-deobf stops here."""
+    args = ctx.args
+    corpus_agg = de.corpus_agg
+    assert corpus_agg is not None
+    lb = max(1, corpus_agg["lines_before"])
+    corpus_agg["line_reduction_pct"] = round(100.0 * (corpus_agg["lines_before"] - corpus_agg["lines_after"]) / lb, 2)
+    corpus_agg["switch_only_kept"] = d.counts["switch_only_kept"]
+    corpus_agg["indirect_tail_kept"] = d.counts["indirect_tail_kept"]
+    corpus_agg["remaining_direct_bridges"] = br.counts["direct"]
+    corpus_agg["plt_direct_bridges"] = br.counts["plt_direct"]
+    corpus_agg["hook_direct_bridges"] = br.counts["hook_direct"]
+    corpus_agg["orig_image_bridges"] = br.counts["orig"]
+    corpus_agg["dispatch_entries"] = len(d.table_entries)
+    corpus_agg["overrides"] = overrides_report
+    if args.complete:
+        corpus_agg["complete_mode"] = True
+        corpus_agg["complete_overrides"] = len(sup.vas)
+        corpus_agg["arity_widened_call_sites"] = ts.arity_widened
+        corpus_agg["arity_skipped_call_sites"] = ts.arity_skipped
+        corpus_agg["code_ptrs_rewritten"] = len(ts.codeptr_used)
+        corpus_agg["missing_guest_fns"] = [f"0x{v:08x}" for v in br.missing_guest_vas]
+        corpus_agg["abi_risk_counts"] = risk_kinds(d.complete_risks)
+        write_risk_ledger(d.complete_risks)
+
+    corpus_agg["elapsed_sec"] = round(time.time() - de.t_start, 2)
+    CORPUS_DEOBF_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    CORPUS_DEOBF_REPORT.write_text(json.dumps(corpus_agg, indent=2) + "\n", encoding="utf-8")
+    print(f"[win-dll] De-obfuscation evidence ({corpus_agg['deobf_verify']}): {corpus_agg['deobf_pass']:,} pass, "
+          f"{corpus_agg['deobf_fail']:,} fail, {corpus_agg['deobf_unproven']:,} unproven (raw bodies built)", flush=True)
+    if args.strict_deobf and (corpus_agg["deobf_fail"] or corpus_agg["deobf_unproven"]):
+        raise SystemExit(f"--strict-deobf: {corpus_agg['deobf_fail']} failed and {corpus_agg['deobf_unproven']} "
+                         f"unproven de-obfuscated bodies (see {CORPUS_DEOBF_REPORT})")
+    print(
+        f"[win-dll] De-obfuscated {len(col.shards)} shards ({corpus_agg['functions_processed']:,} funcs) in "
+        f"{corpus_agg['elapsed_sec']:.1f}s: dead_flags={corpus_agg['dead_flags_removed']:,}, "
+        f"unused_locals={corpus_agg['unused_locals_pruned']:,}, struct_ifs={corpus_agg['structured_ifs']:,}, "
+        f"if_else={corpus_agg['structured_if_else']:,}, loops={corpus_agg['structured_loops']:,}, "
+        f"fused_conds={corpus_agg['fused_conditions']:,}, stk_elided={corpus_agg['stack_frames_elided']:,}, "
+        f"musttail={corpus_agg['musttail_annotated']:,}, fused_calls={corpus_agg['direct_callees_fused']:,}, "
+        f"lines_reduced={corpus_agg['line_reduction_pct']:.2f}% "
+        f"({corpus_agg['lines_before']:,} -> {corpus_agg['lines_after']:,})",
+        flush=True,
+    )
+
+
+def exports_text(table_entries: list[tuple[int, int, int, str]], n_plt: int, dllexport: bool, complete: bool,
+                 coverage: bool, codeptr_used: Iterable[int]) -> str:
+    """The single-dispatch C API (which avoids the PE32+ limit of 65,535 exports): the function table,
+    svm_lookup_func, the PLT and hook slots and their initializers; --complete adds native code pointers and
+    the default body of each dispatch hook."""
+    exp_attr = "__declspec(dllexport) " if dllexport else ""
+    table_sym_by_va = {va: sym for va, _sz, _fl, sym in table_entries}
+    unique_syms = sorted(set(table_sym_by_va.values()))
+    lines = [
+        "#include <algorithm>",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <cstdio>",
+        "#include <cstdlib>",
+        "#include <cstring>",
+        "",
+        "#define SVM_FAULT_IMPLEMENTATION",
+        '#include "svm_fault.hpp"',
+        *(["#define SVM_COVERAGE_IMPLEMENTATION", '#include "svm_coverage.hpp"'] if coverage else []),
+        "",
+        'extern "C" uint32_t g_svm_win_teb_tls_offset = 0;',
+        f'extern "C" uint64_t g_svm_win_image_base = 0x{IMAGE_BASE:x}ULL;',
+        f'extern "C" [[gnu::used]] void* g_svm_plt_dispatch[{n_plt}] = {{}};',
+        f'extern "C" [[gnu::used]] void* g_svm_hook_dispatch[{len(_NATIVE_HOOK_RVAS)}] = {{}};',
+        "",
+        f"static constexpr std::uint64_t kNativeHookRvas[{len(_NATIVE_HOOK_RVAS)}] = {{" +
+        ", ".join(f"0x{va:08x}ULL" for va in _NATIVE_HOOK_RVAS) + "};",
+        "",
+        "struct SvmFuncTableEntry {",
+        "    std::uint64_t va;",
+        "    std::uint32_t size;",
+        "    std::uint32_t flags;",
+        "    void* fn_ptr;",
+        "};",
+        "",
+        'extern "C" {',
+        *(f"void {s}();" for s in unique_syms),
+        "}",
+        "",
+        "static const SvmFuncTableEntry kFuncTable[] = {",
+        *(f"    {{0x{va:08x}ULL, {sz}u, {fl}u, reinterpret_cast<void*>(&{sym})}}," for va, sz, fl, sym in table_entries),
+        "};",
+        "",
+    ]
+    if complete:
+        hook_defaults = ", ".join(
+            f"reinterpret_cast<void*>(&{table_sym_by_va[hva]})" if hva in table_sym_by_va else "nullptr"
+            for hva in _NATIVE_HOOK_RVAS
+        )
+        lines.extend([
+            "// Native function pointers for `lea reg, [rip+func]` sites (see rewrite_code_ptrs).",
+            *(f'extern "C" void* const {codeptr_symbol(va)} = reinterpret_cast<void*>(&{table_sym_by_va[va]});'
+              for va in sorted(codeptr_used)),
+            "",
+            "// Standalone default for each dispatch hook = its lifted C++20 body (overrides replace it).",
+            f"static void* const kNativeHookDefaults[{len(_NATIVE_HOOK_RVAS)}] = {{{hook_defaults}}};",
+            "",
+            'extern "C" void* g_svm_missing_guest_handler = nullptr;',
+            'extern "C" [[noreturn]] __attribute__((sysv_abi)) void svm_missing_guest_fn(std::uint64_t rva) {',
+            "    using Handler = void (*)(std::uint64_t);",
+            "    if (g_svm_missing_guest_handler) reinterpret_cast<Handler>(g_svm_missing_guest_handler)(rva);",
+            "    svm_lift_fault(4u, rva, 0);  // SVM_FAULT_MISSING_FN",
+            "}",
+            "",
+        ])
+    hook_init = (
+        "        g_svm_hook_dispatch[i] = kNativeHookDefaults[i] ? kNativeHookDefaults[i]"
+        " : reinterpret_cast<void*>(image_base + kNativeHookRvas[i]);"
+        if complete else
+        "        g_svm_hook_dispatch[i] = reinterpret_cast<void*>(image_base + kNativeHookRvas[i]);"
+    )
+    lines.extend([
+        f'extern "C" {exp_attr}void svm_decomp_init(std::uint64_t image_base, std::uint32_t teb_tls_offset) {{',
+        "    g_svm_win_image_base = image_base;",
+        "    g_svm_win_teb_tls_offset = teb_tls_offset;",
+        f"    for (std::size_t i = 0; i < {len(_NATIVE_HOOK_RVAS)}u; ++i) {{",
+        hook_init,
+        "    }",
+        "}",
+        "",
+        f'extern "C" {exp_attr}void svm_decomp_init_plt(const void* const* table, std::size_t count) {{',
+        "    if (!table) return;",
+        f"    const std::size_t n = (count < {n_plt}u) ? count : {n_plt}u;",
+        "    std::memcpy(g_svm_plt_dispatch, table, n * sizeof(void*));",
+        "}",
+        "",
+        f'extern "C" {exp_attr}void svm_decomp_init_hooks(const void* const* table, std::size_t count) {{',
+        "    if (!table) return;",
+        f"    const std::size_t n = (count < {len(_NATIVE_HOOK_RVAS)}u) ? count : {len(_NATIVE_HOOK_RVAS)}u;",
+        "    for (std::size_t i = 0; i < n; ++i) {",
+        "        if (table[i]) g_svm_hook_dispatch[i] = const_cast<void*>(table[i]);",
+        "    }",
+        "}",
+        "",
+        f'extern "C" {exp_attr}const SvmFuncTableEntry* svm_get_func_table(std::size_t* count) {{',
+        "    if (count) *count = sizeof(kFuncTable) / sizeof(kFuncTable[0]);",
+        "    return kFuncTable;",
+        "}",
+        "",
+        f'extern "C" {exp_attr}void* svm_lookup_func(std::uint64_t rva) {{',
+        "    constexpr std::size_t n = sizeof(kFuncTable) / sizeof(kFuncTable[0]);",
+        "    const auto* end = kFuncTable + n;",
+        "    const auto* it = std::lower_bound(kFuncTable, end, rva,",
+        "        [](const SvmFuncTableEntry& e, std::uint64_t v) { return e.va < v; });",
+        "    if (it != end && it->va == rva) return it->fn_ptr;",
+        "    return nullptr;",
+        "}",
+    ])
+    if coverage:
+        lines.extend([
+            "",
+            f'extern "C" {exp_attr}bool svm_coverage_dump(const char* path) {{',
+            "    return svm::coverage::write_guest_vas(path, kFuncTable, sizeof(kFuncTable) / sizeof(kFuncTable[0]));",
+            "}",
+            "namespace {",
+            "struct CoverageAtExit {",
+            "    CoverageAtExit() {",
+            "        std::atexit([] {",
+            '            const char* out = std::getenv("SVM_COVERAGE_OUT");',
+            '            svm_coverage_dump(out && *out ? out : "svm_live_coverage.txt");',
+            "        });",
+            "    }",
+            "} g_coverage_at_exit;",
+            "}  // namespace",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class Exports:
+    dll: Path  # decomp_dll_exports.cpp
+    static: Path | None  # decomp_static_exports.cpp (--static-lib)
+
+
+def stage_exports(ctx: BuildContext, d: Dispatch, br: Bridges, ts: TextStats) -> Exports:
+    args = ctx.args
+
+    def emit(path: Path, dllexport: bool) -> Path:
+        write_if_changed(path, exports_text(d.table_entries, br.n_plt, dllexport, args.complete, args.coverage,
+                                            ts.codeptr_used))
+        return path
+
+    dll = emit(ctx.out_dir / "decomp_dll_exports.cpp", dllexport=(args.arch == "x86_64"))
+    static = emit(ctx.out_dir / "decomp_static_exports.cpp", dllexport=False) if args.static_lib else None
+    return Exports(dll, static)
+
+
+def select_shards(shards: list[Path], limit: int) -> list[Path]:
+    """--shard-limit: a prioritized, diverse slice for fast cross-architecture smoke builds (up to half the slots
+    go to shards that use rare runtime features, the rest are spread evenly over the corpus)."""
+    if limit <= 0 or len(shards) <= limit:
+        return shards
+    prio: list[Path] = []
+    prio_set: set[Path] = set()
+    needles = ("atomic_cmpxchg16b", "udiv128", "sdiv128", "_mm256_", "_mm_cvtph_ps", "returns_twice", "fs_rd",
+               "cpuid", "rdtsc", "SVM_MUSTTAIL")
+    for sp in shards:
+        txt = sp.read_text("utf-8", errors="replace")
+        if any(nd in txt for nd in needles) and len(prio) < (limit // 2):
+            prio.append(sp)
+            prio_set.add(sp)
+    rem_slots = limit - len(prio)
+    rest = [sp for sp in shards if sp not in prio_set]
+    step = max(1, len(rest) // max(1, rem_slots))
+    prio.extend(rest[i] for i in range(0, len(rest), step))
+    return prio[:limit]
+
+
+@dataclass
+class Objects:
+    shard_objs: list[Path]
+    pic: Path
+    exports: Path
+    static_exports: Path
+    bridge: Path
+    rsp: Path
+    n_shards: int
+    units: int = 0
+    compiled: int = 0  # units actually rebuilt (the rest were up to date)
+
+    @property
+    def dll_objs(self) -> list[Path]:
+        return self.shard_objs + [self.pic, self.exports, self.bridge]
+
+
+def compile_key(src: Path, flags: Iterable[str], pch_digest: str) -> str:
+    """Content key of one object: the source text, the compiler flags and the PCH it includes."""
+    h = hashlib.sha256(src.read_bytes())
+    h.update("\0".join(flags).encode())
+    h.update(pch_digest.encode())
+    return h.hexdigest()
+
+
+def stage_compile(ctx: BuildContext, de: DeobfResult, pic_cpp: Path, br: Bridges, ex: Exports) -> Objects:
+    """Compiles each shard and generated unit. An object is rebuilt only when its content key (source, flags,
+    PCH; written next to it as <obj>.key) changed, so a rerun on the same inputs compiles nothing."""
+    args = ctx.args
+    selected = select_shards(de.compile_shards, args.shard_limit)
+    obj_dir = ctx.obj_dir
+    jobs: list[tuple[Path, Path, bool]] = []
+    shard_objs: list[Path] = []
+    for idx, sp in enumerate(selected):
+        obj = obj_dir / f"shard_{idx:04d}_{sp.parent.name}_{sp.stem}.obj"
+        shard_objs.append(obj)
+        jobs.append((sp, obj, True))
+    o = Objects(shard_objs, obj_dir / "decomp_pic_canon.obj", obj_dir / "decomp_dll_exports.obj",
+                obj_dir / "decomp_static_exports.obj",
+                obj_dir / ("decomp_bridge_portable.obj" if ctx.portable_bridges else "decomp_bridge.obj"),
+                ctx.out_dir / "decomp_objs.rsp", len(selected))
+    jobs.append((pic_cpp, o.pic, True))
+    jobs.append((ex.dll, o.exports, False))
+    if ctx.portable_bridges:
+        jobs.append((br.path, o.bridge, True))
+    if ex.static is not None:
+        jobs.append((ex.static, o.static_exports, False))
+
+    o.units = len(jobs) + (not ctx.portable_bridges)
+    pch_digest = hashlib.sha256(ctx.pch.read_bytes()).hexdigest() if ctx.pch.exists() else ""
+    gen_flags = NO_COVERAGE_CFLAGS if args.coverage else ()
+
+    def build(src: Path, obj: Path, use_pch: bool) -> bool:
+        extra = () if use_pch else gen_flags
+        key = compile_key(src, [*_CFLAGS, *extra, f"pch={use_pch}"], pch_digest if use_pch else "")
+        key_path = obj.with_name(obj.name + ".key")
+        if not args.rebuild and obj.exists() and key_path.exists() and key_path.read_text() == key:
+            return False
+        compile_one(src, obj, True, use_pch, ctx.pch, extra)
+        key_path.write_text(key)
+        return True
+
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futs = [pool.submit(build, src, obj, use_pch) for src, obj, use_pch in jobs]
+        done = 0
+        for fut in as_completed(futs):
+            o.compiled += fut.result()
+            done += 1
+            if done % 250 == 0 or done == len(jobs):
+                print(f"[{args.arch}] compiled {done}/{len(jobs)} units ({time.time() - ctx.t0:.1f}s)", flush=True)
+
+    if not ctx.portable_bridges:
+        key = compile_key(br.path, [LLVM_CLANGXX, "-c"], "")
+        key_path = o.bridge.with_name(o.bridge.name + ".key")
+        if args.rebuild or not o.bridge.exists() or not key_path.exists() or key_path.read_text() != key:
+            subprocess.run([LLVM_CLANGXX, "-c", _rel(br.path), "-o", _rel(o.bridge)], check=True, cwd=str(_root()))
+            key_path.write_text(key)
+            o.compiled += 1
+    write_if_changed(o.rsp, "\n".join(_rel(p) for p in o.dll_objs) + "\n")
+    return o
+
+
+def stage_link(ctx: BuildContext, o: Objects, summary: str, small_direct: int) -> list[Path]:
+    """lld-link DLL (hybrid builds) and the static fusion archive (--static-lib). Returns what it wrote."""
+    args = ctx.args
+    out: list[Path] = []
+    dll_path = ctx.out_dir / "svm_decomp_core.dll"
+    if args.complete and not args.static_lib:
+        raise SystemExit("--complete builds the statically fused standalone exe: pass --static-lib")
+    thinlto_linker_flags = [
+        "-flto=thin",
+        "-Xlinker",
+        f"/lldltocache:{_rel(ctx.out_dir / 'thinlto_cache')}",
+        "-Xlinker",
+        f"/opt:lldltojobs={args.jobs}",
+    ] if (args.thinlto and args.arch == "x86_64") else []
+    link_cmd = [LLVM_CLANGXX, "-shared", "-fuse-ld=lld-link", *thinlto_linker_flags, f"@{_rel(o.rsp)}", "-o",
+                _rel(dll_path)]
+    if not args.complete:  # the standalone corpus is linked statically into the host executable only
+        res = subprocess.run(link_cmd, capture_output=True, text=True, cwd=str(_root()))
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed linking {dll_path}:\n{res.stderr or res.stdout}")
+        if res.stderr and "duplicate symbol" in res.stderr.lower():
+            raise RuntimeError(f"Unexpected duplicate symbol warning while linking {dll_path}:\n{res.stderr}")
+        out.append(dll_path)
+
+    print(f"Built {dll_path} in {time.time() - ctx.t0:.1f}s: {summary} (small_direct_only={small_direct}, "
+          "5 PE exports).")
+    if args.static_lib:
+        def _win_path(p: Path) -> str:
+            s = str(p.resolve())
+            if s.startswith("/mnt/") and len(s) > 6 and s[6] == "/":
+                return f"{s[5].upper()}:{s[6:]}"
+            return _rel(p)
+
+        static_objs = o.shard_objs + [o.pic, o.static_exports, o.bridge]
+        static_rsp = BUILD_DIR / "decomp_static_objs.rsp"
+        write_if_changed(static_rsp, "\n".join(f'"{_win_path(p)}"' for p in static_objs) + "\n")
+        out.append(static_rsp)
+        static_lib = BUILD_DIR / "svm_decomp_core_static.lib"
+        import shutil
+
+        llvm_lib = shutil.which(LLVM_LIB) or (LLVM_LIB if Path(LLVM_LIB).exists() else None)
+        if llvm_lib:
+            lib_res = subprocess.run(
+                [str(llvm_lib), f"/OUT:{_rel(static_lib)}", f"@{_rel(static_rsp)}"],
+                capture_output=True, text=True, cwd=str(_root()),
+            )
+            if lib_res.returncode != 0:
+                print(f"[win-dll] WARN llvm-lib failed (static RSP still valid): {lib_res.stderr or lib_res.stdout}", flush=True)
+            else:
+                print(f"Built static fusion RSP {static_rsp} and {static_lib}", flush=True)
+                out.append(static_lib)
+        else:
+            print(f"Built static fusion RSP {static_rsp}", flush=True)
+    return out
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Fuse the shard corpus into svm_decomp_core.dll / a static library")
     ap.add_argument("--jobs", type=int, default=min(12, os.cpu_count() or 8))
     ap.add_argument("--rebuild", action="store_true")
@@ -1069,17 +2193,24 @@ def main() -> None:
              "gating), rewrite function-address constants to native pointers, and trap+report any guest call "
              "left without a C++ body instead of jumping into the (unmapped) original .text.",
     )
-    args = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
     if args.complete and args.arch != "x86_64":
         raise SystemExit("--complete currently targets x86_64")
     _init_paths(args.complete)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    # Extra runtime_hook_vas patch original .text, which a standalone build never maps: keep only dispatch hooks.
-    runtime_hook_vas = frozenset(_NATIVE_HOOK_RVAS) if args.complete else _RUNTIME_HOOK_VAS
-    use_portable_bridges = bool(args.portable_bridges or args.arch == "arm64")
-    out_build_dir = (_root() / "build_arm64") if args.arch == "arm64" else BUILD_DIR
-    out_obj_dir = out_build_dir / "decomp_objs"
-    out_pch_path = out_build_dir / f"svm_runtime_{args.arch}.hpp.pch"
+    out_dir = (_root() / "build_arm64") if args.arch == "arm64" else BUILD_DIR
+    ctx = BuildContext(
+        args=args, out_dir=out_dir, obj_dir=out_dir / "decomp_objs", pch=out_dir / f"svm_runtime_{args.arch}.hpp.pch",
+        # Extra runtime_hook_vas patch original .text, which a standalone build never maps: keep only dispatch hooks.
+        runtime_hook_vas=frozenset(_NATIVE_HOOK_RVAS) if args.complete else _RUNTIME_HOOK_VAS,
+        portable_bridges=bool(args.portable_bridges or args.arch == "arm64"),
+        log=StageLog(out_dir / "build_manifest.json", _root()),
+    )
+    log = ctx.log
 
     global _CFLAGS
     _CFLAGS = build_cflags(args.opt_level, args.march, args.thinlto, arch=args.arch, coverage=args.coverage)
@@ -1091,1008 +2222,87 @@ def main() -> None:
             if s and not s.startswith("#"):
                 excluded_vas.add(int(s, 16))
 
-    t0 = time.time()
-    shards, pic_dups = collect_shards(include_complete=args.complete)
-    # Manifest-listed override bodies (re-lifts, rewrites) go first, so their definition wins; the bodies they
-    # replace are stripped from the other shards below.
-    override_adm = _overrides.admit_from_disk(shards_root(), _T.db_path(), complete=args.complete,
-                                              allow_unproven_groups=args.allow_unproven_groups)
-    # SVM_REWRITE lines are written out as explicit adapter definitions for the line-based passes below.
-    protos = _overrides.manifest_protos(override_adm.admitted)
-    expanded_dir = out_build_dir / "overrides_expanded" / OVERRIDES_DIR  # keeps the dir name the passes skip
-    override_files: list[Path] = []
-    for i, fp in enumerate(override_adm.files):
-        txt = fp.read_text("utf-8", errors="replace")
-        exp = _overrides.expand_rewrites(txt, protos)
-        if exp != txt:
-            expanded_dir.mkdir(parents=True, exist_ok=True)
-            fp = expanded_dir / f"{i:03d}_{fp.name}"
-            fp.write_text(exp, encoding="utf-8")
-        override_files.append(fp)
-    shards = override_files + shards
-    for ob, why in override_adm.rejected:
-        print(f"[win-dll] override 0x{ob.va:08x} ({ob.file.name}) not admitted: {why}", flush=True)
-    # Absorbed functions of admitted rewrite groups leave the corpus; nothing outside the group may reach them.
-    from sysvmatch.indexer import relative_relocs
+    with log.stage("collect") as rec:
+        col = stage_collect(ctx, excluded_vas)
+        rec["counts"] = {"shards": len(col.shards), "pic_files": len(col.pic_dups),
+                         "overrides_admitted": len(col.override_adm.files), "excluded_vas": len(col.excluded_vas)}
 
-    _overrides.enforce_closed_groups(override_adm, shards + pic_dups, relative_relocs(_T.get_target()))
-    excluded_vas |= override_adm.absorbed
-    if not shards:
-        raise RuntimeError("No verified C++20 shards found")
-
-    out_obj_dir.mkdir(parents=True, exist_ok=True)
+    ctx.obj_dir.mkdir(parents=True, exist_ok=True)
     if args.rebuild:
-        for stale_obj in out_obj_dir.glob("*.obj"):
+        for stale_obj in ctx.obj_dir.glob("*.obj"):
             stale_obj.unlink(missing_ok=True)
         if args.deobfuscate and args.arch == "x86_64" and DEOBF_DIR.exists():
             for stale_cpp in DEOBF_DIR.rglob("shard_*.cpp"):
                 stale_cpp.unlink(missing_ok=True)
-    ensure_win_pch(args.rebuild, pch_path=out_pch_path)
+    ensure_win_pch(args.rebuild, pch_path=ctx.pch)
 
-    conn = sqlite3.connect(f"file:{_T.db_path()}?mode=ro", uri=True)
-    func_sizes = dict(conn.execute("SELECT va, size FROM functions").fetchall())
-    conn.close()
+    with log.stage("scan") as rec:
+        sc = scan_shards(col.shards)
+        ps = collect_pic(col.pic_dups)
+        rec["counts"] = {"defined": len(sc.defined), "pic_bodies": len(ps.bodies), "pic_aliases": len(ps.aliases),
+                         "clobber_callers": len(sc.clobber_callers)}
 
-    orig_img = _T.elf_path().read_bytes()  # original image bytes (read-only input)
-    e_phoff = struct.unpack_from("<Q", orig_img, 32)[0]
-    e_phentsize, e_phnum = struct.unpack_from("<HH", orig_img, 54)
-    phdrs = [struct.unpack_from("<IIQQQQQQ", orig_img, e_phoff + i * e_phentsize) for i in range(e_phnum)]
-    md = Cs(CS_ARCH_X86, CS_MODE_64)
-    md.detail = True
+    with log.stage("dispatch") as rec:
+        d = stage_dispatch(ctx, sc, ps, col.excluded_vas)
+        rec["counts"] = {"entries": len(d.table_entries), "abi_risks": len(d.complete_risks), **d.counts}
 
-    defined: list[tuple[int, str, str, int]] = []
-    seen_def_vas: set[int] = set()
-    referenced_callees: set[int] = set()
-    expected_ret_types: dict[int, set[str]] = {}
-    shard_texts: list[tuple[list[str], list[tuple[int, int, dict[str, int]]]]] = []
-    switch_count_by_va: dict[int, int] = {}
-    has_good_indir_tail: set[int] = set()
-    has_bad_indir_tail: set[int] = set()
-    max_fwd_rsp_by_va: dict[int, int] = {}
+    with log.stage("supersede") as rec:
+        sup = stage_supersede(ctx, col, d)
+        rec["counts"] = {"superseded": len(sup.vas), "arity_defs": len(sup.def_nstk)}
 
-    def_line_re = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+(svm_va_([0-9a-fA-F]{8}))\s*\(')
-    call_va_re = re.compile(r"__svm_va_([0-9a-fA-F]{8})\(")
-    fwd_rsp_re = re.compile(r"svm::rd<uint64_t>\(rsp \+ (\d+)ULL\)")
-    musttail_re = re.compile(r"^(\s*)return\s+reinterpret_cast<([^(]+)\(\s*(?:SVM_SYSV_ABI\s+)?\*\)\(([^)]*)\)>\((.+?)\)\(([^;]*)\);\s*$")
+    ts = TextStats()
+    with log.stage("pic") as rec:
+        pic_cpp, pic_text = stage_pic(ctx, ps, sup, ts)
+        log.wrote(rec, pic_cpp)
 
-    bridge_decl_sigs: dict[int, tuple[str, int]] = {}
-    ext_decl_re = re.compile(
-        r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+__svm_va_([0-9a-fA-F]{8})\s*\(([^)]*)\)',
-        re.MULTILINE,
-    )
-    for sp in shards:
-        txt = sp.read_text("utf-8", errors="replace")
-        file_callee_ret: dict[int, str] = {}
-        for exp_rt, hex_va in CALLEE_RE.findall(txt):
-            cva = int(hex_va, 16)
-            referenced_callees.add(cva)
-            file_callee_ret[cva] = exp_rt
-        for m_ex in ext_decl_re.finditer(txt):
-            e_rt, e_va, e_args = m_ex.group(1), int(m_ex.group(2), 16), m_ex.group(3).strip()
-            e_na = len([a for a in e_args.split(",") if a.strip()]) if (e_args and e_args != "void") else 0
-            bridge_decl_sigs.setdefault(e_va, (e_rt, e_na))
-        lines = txt.splitlines()
-        nlines = len(lines)
-        best_spans: list[tuple[int, int, dict[str, int]]] = []
-        idx = 0
-        while idx < nlines:
-            ln = lines[idx]
-            m_d = def_line_re.match(ln)
-            if not (m_d and _is_real_definition(lines, idx)):
-                idx += 1
-                continue
-            ret_type, sym, hex_va = m_d.group(1), m_d.group(2), m_d.group(3)
-            hdr_end = idx
-            while hdr_end + 1 < nlines and "{" not in lines[hdr_end]:
-                hdr_end += 1
-            hdr_join = " ".join(lines[idx : hdr_end + 1])
-            p0 = hdr_join.find("(")
-            p1 = hdr_join.find(")", p0 + 1) if p0 != -1 else -1
-            arg_slice = hdr_join[p0 + 1 : p1].strip() if (p0 != -1 and p1 > p0) else ""
-            n_args = len([a for a in arg_slice.split(",") if a.strip()]) if (arg_slice and arg_slice != "void") else 0
-            cur_va = int(hex_va, 16)
+    with log.stage("deobfuscate") as rec:
+        de = stage_deobfuscate(ctx, col, sc, d, sup, pic_text, ts)
+        rec["counts"] = {"ran": de.corpus_agg is not None, "compile_shards": len(de.compile_shards),
+                         "bridge_callees": len(de.bridge_callees)}
+        if de.corpus_agg is not None:
+            rec["counts"].update({k: de.corpus_agg[k] for k in ("deobf_pass", "deobf_fail", "deobf_unproven")})
+        log.wrote(rec, *de.compile_shards)
 
-            if ln.rstrip().endswith("}"):
-                fn_end = idx
-            else:
-                fn_end = hdr_end
-                while fn_end + 1 < nlines and not lines[fn_end].startswith("}"):
-                    fn_end += 1
-
-            if cur_va not in seen_def_vas:
-                seen_def_vas.add(cur_va)
-                defined.append((cur_va, ret_type, sym, n_args))
-                lbl_map: dict[str, int] = {}
-                for k in range(idx + 1, fn_end + 1):
-                    lm = _LBL_LINE_RE.match(lines[k])
-                    if lm:
-                        lbl_map[lm.group(1)] = k
-                best_spans.append((idx, fn_end, lbl_map))
-                for k in range(idx + 1, fn_end + 1):
-                    fln = lines[k]
-                    if "switch (" in fln and "- svm::va(0)" in fln:
-                        switch_count_by_va[cur_va] = switch_count_by_va.get(cur_va, 0) + 1
-                    if "return reinterpret_cast<" in fln:
-                        mmt = musttail_re.match(fln)
-                        if mmt:
-                            t_ret = mmt.group(2).strip()
-                            t_args = [a for a in mmt.group(3).split(",") if a.strip()]
-                            tgt_e = mmt.group(4)
-                            if (
-                                t_ret == ret_type
-                                and len(t_args) == n_args
-                                and "__svm_va_" not in tgt_e
-                                and "stk[" not in fln
-                                and "&stk" not in fln
-                            ):
-                                has_good_indir_tail.add(cur_va)
-                            else:
-                                has_bad_indir_tail.add(cur_va)
-                        else:
-                            has_bad_indir_tail.add(cur_va)
-                    for m_c in call_va_re.finditer(fln):
-                        cva = int(m_c.group(1), 16)
-                        exp_rt = file_callee_ret.get(cva)
-                        if not exp_rt:
-                            continue
-                        fst = fln.strip()
-                        if fst.startswith("return ") or fst.startswith("if ("):
-                            expected_ret_types.setdefault(cva, set()).add(exp_rt)
-                        elif exp_rt == "svm::Ret128":
-                            rdx_used = _reg_read_after_cfg(
-                                lines, fn_end, k, lbl_map, "rdx", check_return=True, max_steps=400,
-                            )
-                            rax_used = _reg_read_after_cfg(
-                                lines, fn_end, k, lbl_map, "rax", check_return=True, max_steps=400,
-                            )
-                            if rdx_used:
-                                expected_ret_types.setdefault(cva, set()).add("svm::Ret128")
-                            elif rax_used:
-                                expected_ret_types.setdefault(cva, set()).add("uint64_t")
-                            else:
-                                expected_ret_types.setdefault(cva, set()).add("void")
-                        elif exp_rt == "uint64_t":
-                            rax_used = _reg_read_after_cfg(
-                                lines, fn_end, k, lbl_map, "rax", check_return=True, max_steps=400,
-                            )
-                            expected_ret_types.setdefault(cva, set()).add("uint64_t" if rax_used else "void")
-                        else:
-                            expected_ret_types.setdefault(cva, set()).add(exp_rt)
-                    if "__svm_va_" in fln or "reinterpret_cast<" in fln or f" {cur_va:08x}(" in fln or f"svm_va_{cur_va:08x}(" in fln:
-                        for m_rsp in fwd_rsp_re.finditer(fln):
-                            off_rsp = int(m_rsp.group(1))
-                            if off_rsp > max_fwd_rsp_by_va.get(cur_va, 32):
-                                max_fwd_rsp_by_va[cur_va] = off_rsp
-            idx = fn_end + 1
-        shard_texts.append((lines, best_spans))
-
-    musttail_safe_vas = has_good_indir_tail - has_bad_indir_tail
-    indir_tail_vas = has_good_indir_tail | has_bad_indir_tail
-
-    # Extract canonical PIC stubs & aliases via brace-matching (skip ELF __attribute__((alias)) on COFF)
-    pic_bodies: dict[str, str] = {}
-    pic_ret: dict[str, str] = {}  # PIC body -> its return type (any lifted kind)
-    pic_aliases: list[tuple[int, str]] = []
-    pic_musttail_safe: set[str] = set()
-    pic_atomic: set[str] = set()
-    for pp in pic_dups:
-        ptxt = pp.read_text("utf-8", errors="replace")
-        for m in PIC_START_RE.finditer(ptxt):
-            p_rt, psym = m.group(1), m.group(2)
-            if psym not in pic_bodies:
-                start = m.start()
-                brace_pos = ptxt.find("{", m.end())
-                if brace_pos != -1:
-                    depth = 0
-                    end_pos = brace_pos
-                    for pos in range(brace_pos, len(ptxt)):
-                        ch = ptxt[pos]
-                        if ch == "{":
-                            depth += 1
-                        elif ch == "}":
-                            depth -= 1
-                            if depth == 0:
-                                end_pos = pos + 1
-                                break
-                    body = ptxt[start:end_pos]
-                    if "SVM_SYSV_ABI" not in body.split("{", 1)[0]:
-                        body = body.replace(f'extern "C" {p_rt} ', f'extern "C" SVM_SYSV_ABI {p_rt} ', 1)
-                    if "svm::atomic_" in body:
-                        pic_atomic.add(psym)
-                    p_hdr_line = body.split("{", 1)[0]
-                    hp0, hp1 = p_hdr_line.find("("), p_hdr_line.rfind(")")
-                    h_slice = p_hdr_line[hp0 + 1 : hp1].strip() if (hp0 != -1 and hp1 > hp0) else ""
-                    h_na = len([a for a in h_slice.split(",") if a.strip()]) if (h_slice and h_slice != "void") else 0
-                    p_lines = body.splitlines()
-                    mt_ok = False
-                    mt_bad = False
-                    new_p_lines: list[str] = []
-                    for pln in p_lines:
-                        if "return reinterpret_cast<" in pln:
-                            mmt = musttail_re.match(pln)
-                            if mmt:
-                                t_ret = mmt.group(2).strip()
-                                t_args = [a for a in mmt.group(3).split(",") if a.strip()]
-                                tgt_e = mmt.group(4)
-                                if t_ret == p_rt and len(t_args) == h_na and "__svm_va_" not in tgt_e and "stk[" not in pln and "&stk" not in pln:
-                                    mt_ok = True
-                                    if "SVM_MUSTTAIL" not in pln:
-                                        pln = f"{mmt.group(1)}SVM_MUSTTAIL {pln.lstrip()}"
-                                else:
-                                    mt_bad = True
-                            else:
-                                mt_bad = True
-                        new_p_lines.append(pln)
-                    if mt_ok and not mt_bad:
-                        pic_musttail_safe.add(psym)
-                        body = "\n".join(new_p_lines)
-                    pic_bodies[psym] = body
-                    pic_ret[psym] = p_rt
-        for hex_va, target_sym in PIC_ALIAS_RE.findall(ptxt):
-            va = int(hex_va, 16)
-            pic_aliases.append((va, target_sym))
-
-    # Filter out return-type ABI clobbers cleanly via intra-procedural CFG liveness
-    ret128_callees = {cva for cva, rts in expected_ret_types.items() if "svm::Ret128" in rts or "svm::RetXmm2" in rts}
-    xmm_callees = {cva for cva, rts in expected_ret_types.items() if "__m128" in rts}
-    clobber_callers: set[int] = set()
-    atomic_vas: set[int] = set()
-
-    for lines, best_spans in shard_texts:
-        for fn_start, fn_end, lbl_map in best_spans:
-            m_d = def_line_re.match(lines[fn_start])
-            if not m_d:
-                continue
-            cur_va = int(m_d.group(3), 16)
-            for idx in range(fn_start + 1, fn_end + 1):
-                ln = lines[idx]
-                if "svm::atomic_" in ln:
-                    atomic_vas.add(cur_va)
-                if cur_va in clobber_callers:
-                    continue
-                is_indir = "reinterpret_cast<" in ln
-                if ("__svm_va_" in ln or is_indir) and "rdx = 0ULL;" in ln:
-                    m_c = call_va_re.search(ln)
-                    if is_indir or (m_c and int(m_c.group(1), 16) in ret128_callees):
-                        if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "rdx", check_return=False, max_steps=100):
-                            clobber_callers.add(cur_va)
-                            continue
-                if ("__svm_va_" in ln or is_indir) and "rax =" in ln and "ymm[0] = svm::Ymm{};" in ln:
-                    m_c = call_va_re.search(ln)
-                    if is_indir or (m_c and int(m_c.group(1), 16) in xmm_callees):
-                        if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "ymm0", check_return=False, max_steps=100):
-                            clobber_callers.add(cur_va)
-                            continue
-                if ("__svm_va_" in ln or is_indir) and "rax = 0ULL;" in ln:
-                    if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "rax", check_return=False, max_steps=100):
-                        clobber_callers.add(cur_va)
-                        continue
-                if "for (int _zi = 1; _zi < 16; ++_zi) ymm[_zi] = svm::Ymm{};" in ln:
-                    if _reg_read_after_cfg(lines, fn_end, idx, lbl_map, "ymm1", check_return=False, max_steps=41):
-                        clobber_callers.add(cur_va)
-    del shard_texts
-
-    abi_ret_by_va: dict[int, str] = {}
-    abi_sigs_path = _T.get_target().abi_signatures
-    if abi_sigs_path is not None and abi_sigs_path.exists():
-        try:
-            abi_doc = json.loads(abi_sigs_path.read_text(encoding="utf-8"))
-            for k, v in abi_doc.get("sigs", {}).items():
-                rk = v.get("r", "i64")
-                if rk != "i64":
-                    abi_ret_by_va[int(k, 16)] = rk
-        except Exception as exc:
-            print(f"[win-dll] WARN: could not load {abi_sigs_path}: {exc}", flush=True)
-
-    def abi_ret_compatible(va: int, ret_type: str) -> bool:
-        return _abi_check.index_compatible(abi_ret_by_va.get(va, "i64"), ret_type)
-
-    caller_ret_compatible = _abi_check.caller_compatible
-
-    abi_mismatch_filtered = 0
-    small_direct_count = 0
-    atomic_lock_kept = 0
-    switch_only_kept = 0
-    indirect_tail_kept = 0
-    seen_vas: set[int] = set()
-    table_entries: list[tuple[int, int, int, str]] = []
-    def_sig_by_va: dict[int, tuple[str, str, int]] = {}
-    # --complete: every lifted function is admitted (standalone never patches original .text); each gate the
-    # hybrid build would have applied is recorded as an ABI risk for the verification backlog instead.
-    complete_risks: dict[int, list[str]] = {}
-
-    def gate(va: int, reason: str) -> bool:
-        """True = reject (hybrid). In --complete, record the risk and admit."""
-        if args.complete:
-            complete_risks.setdefault(va, []).append(reason)
-            return False
-        return True
-
-    for va, ret_type, sym, n_args in defined:
-        if va in seen_vas:
-            continue
-        seen_vas.add(va)
-        if va in excluded_vas or (va in runtime_hook_vas and not args.complete):
-            continue
-        if va in clobber_callers and gate(va, "clobber_caller"):
-            continue
-        if not abi_ret_compatible(va, ret_type):
-            abi_mismatch_filtered += 1
-            if gate(va, f"abi_ret:{abi_ret_by_va.get(va)}!={ret_type}"):
-                continue
-        exp_set = expected_ret_types.get(va)
-        if not caller_ret_compatible(ret_type, exp_set) and gate(va, f"caller_ret:{sorted(exp_set or [])}!={ret_type}"):
-            continue
-        sz = func_sizes.get(va, 0)
-        off = va_to_file_offset(phdrs, va)
-        if sz < 1 or off is None or off + sz > len(orig_img):
-            continue
-        is_atom = va in atomic_vas
-        is_mt = va in musttail_safe_vas
-        sw_cnt = 0 if va in indir_tail_vas else switch_count_by_va.get(va, 0)
-        def_n_stk = max(4, n_args - 14)
-        max_fwd_rsp = max_fwd_rsp_by_va.get(va, 32)
-        patch_ok = check_patch_safe(
-            md, orig_img[off : off + sz], va, sz, ret_type,
-            allow_atomic_lock=is_atom, switch_jmp_count=sw_cnt,
-            allow_musttail_indirect=is_mt,
-            n_stk=def_n_stk, max_fwd_rsp_off=max_fwd_rsp,
-        )
-        if patch_ok or args.complete:
-            flags = 0 if (sz >= 5 and patch_ok and va not in complete_risks) else 1
-            if flags:
-                small_direct_count += 1
-            if is_atom:
-                atomic_lock_kept += 1
-            if sw_cnt > 0:
-                switch_only_kept += 1
-            if is_mt:
-                indirect_tail_kept += 1
-            table_entries.append((va, sz, flags, sym))
-            def_sig_by_va[va] = (sym, ret_type, n_args)
-
-    for va, psym in pic_aliases:
-        if va in seen_vas or psym not in pic_bodies:
-            continue
-        seen_vas.add(va)
-        if va in excluded_vas or (va in runtime_hook_vas and not args.complete):
-            continue
-        if va in clobber_callers and gate(va, "clobber_caller"):
-            continue
-        p_rt = pic_ret.get(psym, "uint64_t")
-        if not abi_ret_compatible(va, p_rt):
-            abi_mismatch_filtered += 1
-            if gate(va, f"abi_ret:{abi_ret_by_va.get(va)}!={p_rt}"):
-                continue
-        exp_set = expected_ret_types.get(va)
-        if not caller_ret_compatible(p_rt, exp_set) and gate(va, f"caller_ret:{sorted(exp_set or [])}!={p_rt}"):
-            continue
-        sz = func_sizes.get(va, 0)
-        off = va_to_file_offset(phdrs, va)
-        if sz < 1 or off is None or off + sz > len(orig_img):
-            continue
-        is_p_atom = psym in pic_atomic
-        is_p_mt = psym in pic_musttail_safe
-        p_hdr = pic_bodies[psym].split("{", 1)[0]
-        p0, p1 = p_hdr.find("("), p_hdr.rfind(")")
-        p_slice = p_hdr[p0 + 1 : p1].strip() if (p0 != -1 and p1 > p0) else ""
-        p_na = len([a for a in p_slice.split(",") if a.strip()]) if (p_slice and p_slice != "void") else 0
-        p_patch_ok = check_patch_safe(
-            md, orig_img[off : off + sz], va, sz, p_rt,
-            allow_atomic_lock=is_p_atom,
-            allow_musttail_indirect=is_p_mt,
-            n_stk=max(4, p_na - 14),
-        )
-        if p_patch_ok or args.complete:
-            flags = 0 if (sz >= 5 and p_patch_ok and va not in complete_risks) else 1
-            if flags:
-                small_direct_count += 1
-            if is_p_atom:
-                atomic_lock_kept += 1
-            if is_p_mt:
-                indirect_tail_kept += 1
-            table_entries.append((va, sz, flags, psym))
-            def_sig_by_va[va] = (psym, p_rt, p_na)
-
-    table_entries.sort(key=lambda t: t[0])
-    table_sym_by_va: dict[int, str] = {va: sym for va, _sz, _fl, sym in table_entries}
-    if args.strict_abi and args.complete and complete_risks:
-        risk_path = _T.reports_dir() / "complete_abi_risks.json"
-        risk_path.parent.mkdir(parents=True, exist_ok=True)
-        risk_path.write_text(json.dumps(
-            {f"0x{va:08x}": rs for va, rs in sorted(complete_risks.items())}, indent=0) + "\n", encoding="utf-8")
-        kinds: dict[str, int] = {}
-        for rs in complete_risks.values():
-            for r in rs:
-                kinds[r.split(":", 1)[0]] = kinds.get(r.split(":", 1)[0], 0) + 1
-        raise SystemExit(f"--strict-abi: {len(complete_risks)} functions in the ABI risk ledger ({kinds}); see {risk_path}")
-
-    codeptr_vas: frozenset[int] = frozenset(table_sym_by_va) if args.complete else frozenset()
-    codeptr_used: set[int] = set()
-    # Admitted override bodies (and, in --complete, complete_overrides/) replace same-VA bodies elsewhere: the
-    # stale copies are stripped during de-obfuscation, or into <build>/decomp_stripped/ without it.
-    superseded_vas: frozenset[int] = override_adm.vas
-    if args.complete:
-        superseded_vas |= frozenset().union(*(
-            shard_defined_vas(sp.read_text("utf-8", errors="replace")) for sp in shards if sp.parent.name == COMPLETE_OVERRIDE_DIR
-        ))
-    if superseded_vas:
-        print(f"[win-dll] overrides: {len(superseded_vas)} bodies supersede earlier copies "
-              f"({len(override_adm.unproven)} admitted without evidence)", flush=True)
-    # --complete: callers lifted before their callee's stack arity was known get widened call sites.
-    def_nstk: dict[int, int] = (
-        {va: n - 14 for va, (_s, _r, n) in def_sig_by_va.items() if n - 14 > 4} if args.complete else {}
-    )
-    arity_widened = arity_skipped = 0
-
-    # 1. Generate COFF-compatible canonical PIC file
-    pic_text = "\n".join(sorted(pic_bodies.values())) + "\n"
-    if def_nstk:
-        pic_text, _pw, _ps = reconcile_call_arity(pic_text, def_nstk)
-        arity_widened += _pw
-        arity_skipped += _ps
-    if codeptr_vas:
-        pic_text, pic_fp = rewrite_code_ptrs(pic_text, codeptr_vas)
-        codeptr_used |= pic_fp
-    pic_cpp = out_build_dir / "decomp_pic_canon.cpp"
-    pic_cpp.write_text(pic_text, encoding="utf-8")
-
-    # 2. Optional equivalence-verified de-obfuscation rollout into <build>/decomp_deobf/ (fuses direct C++ callees too)
-    compile_shards = shards
-    bridge_callees = set(referenced_callees)
-    fused_callees_count = 0
-    if args.deobfuscate and args.arch == "x86_64" and args.shard_limit <= 0:
-        t_deob = time.time()
-        DEOBF_DIR.mkdir(parents=True, exist_ok=True)
-        # Write direct callee map once for workers (excluding _RUNTIME_HOOK_VAS and mismatched sigs)
-        DIRECT_CALLEE_MAP_PATH.write_text(
-            json.dumps({str(k): list(v) for k, v in def_sig_by_va.items() if k not in runtime_hook_vas}),
-            encoding="utf-8",
-        )
-        # Parameter summaries for direct callees only: a runtime hook may replace a body with code that reads more.
-        from sysvmatch.deobfuscate import callee_summaries, typed_summaries
-
-        summaries_path = out_build_dir / "callee_summaries.json"
-        def built_text(sp: Path) -> str:  # as the workers see it: an override supersedes the stale definition
-            txt = sp.read_text("utf-8", errors="replace")
-            if superseded_vas and sp.parent.name not in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
-                txt = strip_superseded_defs(txt, frozenset(superseded_vas))[0]
-            return txt
-
-        texts = [built_text(sp) for sp in shards]
-        summ = typed_summaries(texts, callee_summaries(texts, only=[k for k in def_sig_by_va if k not in runtime_hook_vas]))
-        summaries_path.write_text(json.dumps({f"0x{k:x}": dict(sorted(v.items())) for k, v in sorted(summ.items())})
-                                  + "\n", encoding="utf-8")
-        deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
-        tasks = [(str(sp), str(dp), args.rebuild) for sp, dp in zip(shards, deobf_paths)]
-        corpus_agg = {
-            "shards_processed": len(shards),
-            "functions_processed": 0,
-            "dead_flags_removed": 0,
-            "unused_locals_pruned": 0,
-            "fallthrough_gotos_removed": 0,
-            "dead_labels_removed": 0,
-            "structured_ifs": 0,
-            "structured_if_else": 0,
-            "structured_loops": 0,
-            "fused_conditions": 0,
-            "stack_frames_elided": 0,
-            "musttail_annotated": 0,
-            "folded_identities": 0,
-            "direct_callees_fused": 0,
-            "lines_before": 0,
-            "lines_after": 0,
-        }
-        bridge_callees = {int(hva, 16) for _rt, hva in CALLEE_RE.findall(pic_text)}
-        deobf_workers = min(12, os.cpu_count() or 8)
-        verdict_cache_path = out_build_dir / "deobf_verdicts.json"
-        verdict_cache = json.loads(verdict_cache_path.read_text("utf-8")) if verdict_cache_path.exists() else {}
-        all_verdicts: list[dict] = []
-        with ProcessPoolExecutor(
-            max_workers=deobf_workers, initializer=_init_deobf_worker,
-            initargs=(str(DIRECT_CALLEE_MAP_PATH), sorted(codeptr_vas) or None, sorted(superseded_vas) or None,
-                      def_nstk or None, args.deobf_verify, str(verdict_cache_path), str(summaries_path)),
-        ) as dex:
-            for st, rem_callees, used_fp, verdicts, cache_updates in dex.map(_deobfuscate_shard_task, tasks, chunksize=8):
-                all_verdicts += verdicts
-                verdict_cache.update(cache_updates)
-                arity_widened += st.get("arity_widened", 0)
-                arity_skipped += st.get("arity_skipped", 0)
-                bridge_callees.update(rem_callees)
-                codeptr_used.update(used_fp)
-                for k in (
-                    "functions_processed",
-                    "dead_flags_removed",
-                    "unused_locals_pruned",
-                    "fallthrough_gotos_removed",
-                    "dead_labels_removed",
-                    "structured_ifs",
-                    "structured_if_else",
-                    "structured_loops",
-                    "fused_conditions",
-                    "stack_frames_elided",
-                    "musttail_annotated",
-                    "folded_identities",
-                    "direct_callees_fused",
-                    "lines_before",
-                    "lines_after",
-                ):
-                    corpus_agg[k] += st[k]
-        fused_callees_count = corpus_agg["direct_callees_fused"]
-        compile_shards = deobf_paths
-        if args.deobf_verify != "none":
-            verdict_cache_path.write_text(json.dumps(verdict_cache, indent=0, sort_keys=True) + "\n", encoding="utf-8")
-            n_by = {s: sum(1 for v in all_verdicts if v["status"] == s) for s in ("pass", "fail", "unproven")}
-            quarantined: dict[str, int] = {}
-            for v in all_verdicts:
-                if v["status"] == "pass":
-                    for q in v["quarantined"]:
-                        quarantined[q] = quarantined.get(q, 0) + 1
-            corpus_agg["deobf_verify"] = args.deobf_verify
-            corpus_agg["deobf_pass"], corpus_agg["deobf_fail"], corpus_agg["deobf_unproven"] = (
-                n_by["pass"], n_by["fail"], n_by["unproven"])
-            corpus_agg["deobf_quarantined"] = quarantined
-            corpus_agg["deobf_not_shipped"] = [v for v in all_verdicts if v["status"] != "pass"][:500]
-        else:
-            corpus_agg["deobf_verify"] = "none"
-            corpus_agg["deobf_pass"] = corpus_agg["deobf_fail"] = 0
-            corpus_agg["deobf_unproven"] = corpus_agg["functions_processed"]
-    elif args.deobfuscate and DEOBF_DIR.exists():
-        deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
-        if all(dp.exists() for dp in deobf_paths):
-            bridge_callees = {int(hva, 16) for _rt, hva in CALLEE_RE.findall(pic_text)}
-            for dp in deobf_paths:
-                bridge_callees.update(int(hva, 16) for _rt, hva in CALLEE_RE.findall(dp.read_text("utf-8", errors="replace")))
-            compile_shards = deobf_paths
-    if superseded_vas and compile_shards is shards:
-        compile_shards = strip_superseded_into(shards, superseded_vas, out_build_dir / "decomp_stripped")
-    overrides_report = override_adm.report()
-    (_T.reports_dir()).mkdir(parents=True, exist_ok=True)
+    overrides_report = col.override_adm.report()
+    _T.reports_dir().mkdir(parents=True, exist_ok=True)
     (_T.reports_dir() / "overrides.json").write_text(json.dumps(overrides_report, indent=1) + "\n", encoding="utf-8")
 
-    # 3. Generate minimal bridge file (pure C++20 SVM_MUSTTAIL thunks under --portable-bridges/--arch arm64, else x86_64 ASM)
-    plt_map = load_plt_map()
-    n_plt = max(1, (max(plt_map.values()) + 1) if plt_map else 1)
-    bridge_s = out_build_dir / "decomp_bridge.S"
-    bridge_cpp = out_build_dir / "decomp_bridge_portable.cpp"
-    bridge_lines = ["    .text"]
-    pbridge_decls: list[str] = [
-        '#include "svm_runtime.hpp"',
-        "",
-        f"extern \"C\" void* g_svm_plt_dispatch[{n_plt}];",
-        f"extern \"C\" void* g_svm_hook_dispatch[{len(_NATIVE_HOOK_RVAS)}];",
-        "",
-    ]
-    pbridge_fwd_seen: set[str] = set()
-    pbridge_defs: list[str] = []
-    direct_bridges = 0
-    plt_direct_bridges = 0
-    hook_direct_bridges = 0
-    orig_bridges = 0
-    missing_guest_vas: list[int] = []
-    for cva in sorted(bridge_callees):
-        name = f"__svm_va_{cva:08x}"
-        direct_sym = table_sym_by_va.get(cva)
-        if use_portable_bridges:
-            if direct_sym is not None and cva in def_sig_by_va:
-                _, br_rt, br_na = def_sig_by_va[cva]
-            else:
-                br_rt, br_na = bridge_decl_sigs.get(cva, ("uint64_t", 18))
-            br_nstk = max(4, br_na - 14)
-            param_names = ["a0", "a1", "a2", "a3", "a4", "a5"] + [f"s{si}" for si in range(br_nstk)] + [f"x{xi}" for xi in range(8)]
-            param_types = ["uint64_t"] * (6 + br_nstk) + ["__m128"] * 8
-            sig_params = ", ".join(f"{pt} {pn}" for pt, pn in zip(param_types, param_names))
-            fn_ptr_t = f"{br_rt} (SVM_SYSV_ABI *)({', '.join(param_types)})"
-            call_args = ", ".join(param_names)
-            void_all = " ".join(f"(void){pn};" for pn in param_names)
-            if direct_sym is not None and cva not in runtime_hook_vas:
-                direct_bridges += 1
-                if direct_sym not in pbridge_fwd_seen:
-                    pbridge_fwd_seen.add(direct_sym)
-                    pbridge_decls.append(f'extern "C" SVM_SYSV_ABI {br_rt} {direct_sym}({", ".join(param_types)});')
-                pbridge_defs.extend([
-                    f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{',
-                    f"    SVM_MUSTTAIL return {direct_sym}({call_args});",
-                    "}",
-                ])
-            elif cva in _NATIVE_HOOK_IDX:
-                hook_direct_bridges += 1
-                hidx = _NATIVE_HOOK_IDX[cva]
-                pbridge_defs.extend([
-                    f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{',
-                    f"    SVM_MUSTTAIL return reinterpret_cast<{fn_ptr_t}>(g_svm_hook_dispatch[{hidx}])({call_args});",
-                    "}",
-                ])
-            elif cva in plt_map:
-                plt_direct_bridges += 1
-                pidx = plt_map[cva]
-                pbridge_defs.extend([
-                    f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{',
-                    f"    SVM_MUSTTAIL return reinterpret_cast<{fn_ptr_t}>(g_svm_plt_dispatch[{pidx}])({call_args});",
-                    "}",
-                ])
-            else:
-                orig_bridges += 1
-                if args.arch == "arm64":
-                    pbridge_defs.extend([
-                        f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{',
-                        f"    {void_all}",
-                        f"    svm_lift_fault(4u, 0x{cva:08x}ULL, 0);  // SVM_FAULT_MISSING_FN",
-                        "}",
-                    ])
-                else:
-                    target = IMAGE_BASE + cva
-                    pbridge_defs.extend([
-                        f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{',
-                        f"    SVM_MUSTTAIL return reinterpret_cast<{fn_ptr_t}>(0x{target:x}ULL)({call_args});",
-                        "}",
-                    ])
-        elif direct_sym is not None and cva not in runtime_hook_vas:
-            direct_bridges += 1
-            bridge_lines.extend([
-                f"    .globl {name}",
-                f"{name}:",
-                f"    jmp {direct_sym}",
-            ])
-        elif cva in _NATIVE_HOOK_IDX:
-            hook_direct_bridges += 1
-            disp = _NATIVE_HOOK_IDX[cva] * 8
-            bridge_lines.extend([
-                f"    .globl {name}",
-                f"{name}:",
-                f"    jmp *g_svm_hook_dispatch+{disp}(%rip)",
-            ])
-        elif cva in plt_map:
-            plt_direct_bridges += 1
-            disp = plt_map[cva] * 8
-            bridge_lines.extend([
-                f"    .globl {name}",
-                f"{name}:",
-                f"    jmp *g_svm_plt_dispatch+{disp}(%rip)",
-            ])
-        else:
-            orig_bridges += 1
-            missing_guest_vas.append(cva)
-            target = IMAGE_BASE + cva
-            if args.complete:
-                # No original .text in standalone: report which guest function has no C++20 body, then abort.
-                bridge_lines.extend([
-                    f"    .globl {name}",
-                    f"{name}:",
-                    f"    movl $0x{cva:x}, %edi",
-                    "    jmp svm_missing_guest_fn",
-                ])
-            else:
-                bridge_lines.extend([
-                    f"    .globl {name}",
-                    f"{name}:",
-                    f"    movabs $0x{target:x}, %r11",
-                    "    jmp *%r11",
-                ])
-    if use_portable_bridges:
-        bridge_cpp.write_text("\n".join(pbridge_decls + [""] + pbridge_defs) + "\n", encoding="utf-8")
-    else:
-        bridge_s.write_text("\n".join(bridge_lines) + "\n", encoding="utf-8")
+    with log.stage("bridges") as rec:
+        br = stage_bridges(ctx, sc, d, de)
+        rec["counts"] = dict(br.counts)
+        log.wrote(rec, br.path)
     print(
-        f"[win-dll] ABI-filtered={abi_mismatch_filtered}, small_direct_only={small_direct_count}, "
-        f"atomic_lock={atomic_lock_kept}, switch_only_kept={switch_only_kept}, "
-        f"indirect_tail_kept={indirect_tail_kept}, direct_calls_fused={fused_callees_count:,}, "
-        f"bridges: direct_intra_dll={direct_bridges}, plt_direct={plt_direct_bridges}, "
-        f"hook_direct={hook_direct_bridges}, orig={orig_bridges}",
+        f"[win-dll] ABI-filtered={d.counts['abi_mismatch_filtered']}, small_direct_only={d.counts['small_direct']}, "
+        f"atomic_lock={d.counts['atomic_lock_kept']}, switch_only_kept={d.counts['switch_only_kept']}, "
+        f"indirect_tail_kept={d.counts['indirect_tail_kept']}, direct_calls_fused={de.fused_callees:,}, "
+        f"bridges: direct_intra_dll={br.counts['direct']}, plt_direct={br.counts['plt_direct']}, "
+        f"hook_direct={br.counts['hook_direct']}, orig={br.counts['orig']}",
         flush=True,
     )
 
-    if args.deobfuscate and args.arch == "x86_64" and args.shard_limit <= 0:
-        lb = max(1, corpus_agg["lines_before"])
-        corpus_agg["line_reduction_pct"] = round(100.0 * (corpus_agg["lines_before"] - corpus_agg["lines_after"]) / lb, 2)
-        corpus_agg["switch_only_kept"] = switch_only_kept
-        corpus_agg["indirect_tail_kept"] = indirect_tail_kept
-        corpus_agg["remaining_direct_bridges"] = direct_bridges
-        corpus_agg["plt_direct_bridges"] = plt_direct_bridges
-        corpus_agg["hook_direct_bridges"] = hook_direct_bridges
-        corpus_agg["orig_image_bridges"] = orig_bridges
-        corpus_agg["dispatch_entries"] = len(table_entries)
-        corpus_agg["overrides"] = overrides_report
-        if args.complete:
-            corpus_agg["complete_mode"] = True
-            corpus_agg["complete_overrides"] = len(superseded_vas)
-            corpus_agg["arity_widened_call_sites"] = arity_widened
-            corpus_agg["arity_skipped_call_sites"] = arity_skipped
-            corpus_agg["code_ptrs_rewritten"] = len(codeptr_used)
-            corpus_agg["missing_guest_fns"] = [f"0x{v:08x}" for v in missing_guest_vas]
-            risk_kinds: dict[str, int] = {}
-            for rs in complete_risks.values():
-                for r in rs:
-                    k = r.split(":", 1)[0]
-                    risk_kinds[k] = risk_kinds.get(k, 0) + 1
-            corpus_agg["abi_risk_counts"] = risk_kinds
-            risk_path = _T.reports_dir() / "complete_abi_risks.json"
-            risk_path.write_text(json.dumps(
-                {f"0x{va:08x}": rs for va, rs in sorted(complete_risks.items())}, indent=0) + "\n", encoding="utf-8")
+    if de.corpus_agg is not None:
+        with log.stage("report") as rec:
+            stage_report(ctx, col, d, sup, de, br, ts, overrides_report)
+            rec["counts"] = {"arity_widened": ts.arity_widened, "code_ptrs": len(ts.codeptr_used)}
 
-        corpus_agg["elapsed_sec"] = round(time.time() - t_deob, 2)
-        CORPUS_DEOBF_REPORT.parent.mkdir(parents=True, exist_ok=True)
-        CORPUS_DEOBF_REPORT.write_text(json.dumps(corpus_agg, indent=2) + "\n", encoding="utf-8")
-        print(f"[win-dll] De-obfuscation evidence ({corpus_agg['deobf_verify']}): {corpus_agg['deobf_pass']:,} pass, "
-              f"{corpus_agg['deobf_fail']:,} fail, {corpus_agg['deobf_unproven']:,} unproven (raw bodies built)", flush=True)
-        if args.strict_deobf and (corpus_agg["deobf_fail"] or corpus_agg["deobf_unproven"]):
-            raise SystemExit(f"--strict-deobf: {corpus_agg['deobf_fail']} failed and {corpus_agg['deobf_unproven']} "
-                             f"unproven de-obfuscated bodies (see {CORPUS_DEOBF_REPORT})")
-        print(
-            f"[win-dll] De-obfuscated {len(shards)} shards ({corpus_agg['functions_processed']:,} funcs) in "
-            f"{corpus_agg['elapsed_sec']:.1f}s: dead_flags={corpus_agg['dead_flags_removed']:,}, "
-            f"unused_locals={corpus_agg['unused_locals_pruned']:,}, struct_ifs={corpus_agg['structured_ifs']:,}, "
-            f"if_else={corpus_agg['structured_if_else']:,}, loops={corpus_agg['structured_loops']:,}, "
-            f"fused_conds={corpus_agg['fused_conditions']:,}, stk_elided={corpus_agg['stack_frames_elided']:,}, "
-            f"musttail={corpus_agg['musttail_annotated']:,}, fused_calls={corpus_agg['direct_callees_fused']:,}, "
-            f"lines_reduced={corpus_agg['line_reduction_pct']:.2f}% "
-            f"({corpus_agg['lines_before']:,} -> {corpus_agg['lines_after']:,})",
-            flush=True,
-        )
+    with log.stage("exports") as rec:
+        ex = stage_exports(ctx, d, br, ts)
+        log.wrote(rec, ex.dll, *([ex.static] if ex.static else []))
 
-    # 3b. Generate single-dispatch C API table (avoids PE32+ 65,535 export limit)
-    unique_syms = sorted({sym for _va, _sz, _fl, sym in table_entries})
-    def emit_exports_cpp(path: Path, dllexport: bool) -> None:
-        exp_attr = "__declspec(dllexport) " if dllexport else ""
-        lines = [
-            "#include <algorithm>",
-            "#include <cstddef>",
-            "#include <cstdint>",
-            "#include <cstdio>",
-            "#include <cstdlib>",
-            "#include <cstring>",
-            "",
-            "#define SVM_FAULT_IMPLEMENTATION",
-            '#include "svm_fault.hpp"',
-            *(["#define SVM_COVERAGE_IMPLEMENTATION", '#include "svm_coverage.hpp"'] if args.coverage else []),
-            "",
-            'extern "C" uint32_t g_svm_win_teb_tls_offset = 0;',
-            f'extern "C" uint64_t g_svm_win_image_base = 0x{IMAGE_BASE:x}ULL;',
-            f'extern "C" [[gnu::used]] void* g_svm_plt_dispatch[{n_plt}] = {{}};',
-            f'extern "C" [[gnu::used]] void* g_svm_hook_dispatch[{len(_NATIVE_HOOK_RVAS)}] = {{}};',
-            "",
-            f"static constexpr std::uint64_t kNativeHookRvas[{len(_NATIVE_HOOK_RVAS)}] = {{" +
-            ", ".join(f"0x{va:08x}ULL" for va in _NATIVE_HOOK_RVAS) + "};",
-            "",
-            "struct SvmFuncTableEntry {",
-            "    std::uint64_t va;",
-            "    std::uint32_t size;",
-            "    std::uint32_t flags;",
-            "    void* fn_ptr;",
-            "};",
-            "",
-            'extern "C" {',
-        ]
-        for s in unique_syms:
-            lines.append(f"void {s}();")
-        lines.extend([
-            "}",
-            "",
-            "static const SvmFuncTableEntry kFuncTable[] = {",
-        ])
-        for va, sz, fl, sym in table_entries:
-            lines.append(f"    {{0x{va:08x}ULL, {sz}u, {fl}u, reinterpret_cast<void*>(&{sym})}},")
-        lines.extend([
-            "};",
-            "",
-        ])
-        if args.complete:
-            hook_defaults = ", ".join(
-                f"reinterpret_cast<void*>(&{table_sym_by_va[hva]})" if hva in table_sym_by_va else "nullptr"
-                for hva in _NATIVE_HOOK_RVAS
-            )
-            lines.extend([
-                "// Native function pointers for `lea reg, [rip+func]` sites (see rewrite_code_ptrs).",
-                *(f'extern "C" void* const {codeptr_symbol(va)} = reinterpret_cast<void*>(&{table_sym_by_va[va]});'
-                  for va in sorted(codeptr_used)),
-                "",
-                "// Standalone default for each dispatch hook = its lifted C++20 body (overrides replace it).",
-                f"static void* const kNativeHookDefaults[{len(_NATIVE_HOOK_RVAS)}] = {{{hook_defaults}}};",
-                "",
-                'extern "C" void* g_svm_missing_guest_handler = nullptr;',
-                'extern "C" [[noreturn]] __attribute__((sysv_abi)) void svm_missing_guest_fn(std::uint64_t rva) {',
-                "    using Handler = void (*)(std::uint64_t);",
-                "    if (g_svm_missing_guest_handler) reinterpret_cast<Handler>(g_svm_missing_guest_handler)(rva);",
-                "    svm_lift_fault(4u, rva, 0);  // SVM_FAULT_MISSING_FN",
-                "}",
-                "",
-            ])
-        hook_init = (
-            "        g_svm_hook_dispatch[i] = kNativeHookDefaults[i] ? kNativeHookDefaults[i]"
-            " : reinterpret_cast<void*>(image_base + kNativeHookRvas[i]);"
-            if args.complete else
-            "        g_svm_hook_dispatch[i] = reinterpret_cast<void*>(image_base + kNativeHookRvas[i]);"
-        )
-        lines.extend([
-            f'extern "C" {exp_attr}void svm_decomp_init(std::uint64_t image_base, std::uint32_t teb_tls_offset) {{',
-            "    g_svm_win_image_base = image_base;",
-            "    g_svm_win_teb_tls_offset = teb_tls_offset;",
-            f"    for (std::size_t i = 0; i < {len(_NATIVE_HOOK_RVAS)}u; ++i) {{",
-            hook_init,
-            "    }",
-            "}",
-            "",
-            f'extern "C" {exp_attr}void svm_decomp_init_plt(const void* const* table, std::size_t count) {{',
-            "    if (!table) return;",
-            f"    const std::size_t n = (count < {n_plt}u) ? count : {n_plt}u;",
-            "    std::memcpy(g_svm_plt_dispatch, table, n * sizeof(void*));",
-            "}",
-            "",
-            f'extern "C" {exp_attr}void svm_decomp_init_hooks(const void* const* table, std::size_t count) {{',
-            "    if (!table) return;",
-            f"    const std::size_t n = (count < {len(_NATIVE_HOOK_RVAS)}u) ? count : {len(_NATIVE_HOOK_RVAS)}u;",
-            "    for (std::size_t i = 0; i < n; ++i) {",
-            "        if (table[i]) g_svm_hook_dispatch[i] = const_cast<void*>(table[i]);",
-            "    }",
-            "}",
-            "",
-            f'extern "C" {exp_attr}const SvmFuncTableEntry* svm_get_func_table(std::size_t* count) {{',
-            "    if (count) *count = sizeof(kFuncTable) / sizeof(kFuncTable[0]);",
-            "    return kFuncTable;",
-            "}",
-            "",
-            f'extern "C" {exp_attr}void* svm_lookup_func(std::uint64_t rva) {{',
-            "    constexpr std::size_t n = sizeof(kFuncTable) / sizeof(kFuncTable[0]);",
-            "    const auto* end = kFuncTable + n;",
-            "    const auto* it = std::lower_bound(kFuncTable, end, rva,",
-            "        [](const SvmFuncTableEntry& e, std::uint64_t v) { return e.va < v; });",
-            "    if (it != end && it->va == rva) return it->fn_ptr;",
-            "    return nullptr;",
-            "}",
-        ])
-        if args.coverage:
-            lines.extend([
-                "",
-                f'extern "C" {exp_attr}bool svm_coverage_dump(const char* path) {{',
-                "    return svm::coverage::write_guest_vas(path, kFuncTable, sizeof(kFuncTable) / sizeof(kFuncTable[0]));",
-                "}",
-                "namespace {",
-                "struct CoverageAtExit {",
-                "    CoverageAtExit() {",
-                "        std::atexit([] {",
-                '            const char* out = std::getenv("SVM_COVERAGE_OUT");',
-                '            svm_coverage_dump(out && *out ? out : "svm_live_coverage.txt");',
-                "        });",
-                "    }",
-                "} g_coverage_at_exit;",
-                "}  // namespace",
-            ])
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with log.stage("compile") as rec:
+        o = stage_compile(ctx, de, pic_cpp, br, ex)
+        rec["counts"] = {"units": o.units, "rebuilt": o.compiled}
+        log.wrote(rec, o.rsp)
 
-    exp_cpp = out_build_dir / "decomp_dll_exports.cpp"
-    emit_exports_cpp(exp_cpp, dllexport=(args.arch == "x86_64"))
-    static_exp_cpp = out_build_dir / "decomp_static_exports.cpp"
-    if args.static_lib:
-        emit_exports_cpp(static_exp_cpp, dllexport=False)
-
-    # Optional prioritized/diverse shard slice for fast cross-architecture smoke/corpus verification
-    selected_shards = compile_shards
-    if args.shard_limit > 0 and len(compile_shards) > args.shard_limit:
-        prio: list[Path] = []
-        prio_set: set[Path] = set()
-        needles = ("atomic_cmpxchg16b", "udiv128", "sdiv128", "_mm256_", "_mm_cvtph_ps", "returns_twice", "fs_rd", "cpuid", "rdtsc", "SVM_MUSTTAIL")
-        for sp in compile_shards:
-            txt = sp.read_text("utf-8", errors="replace")
-            if any(nd in txt for nd in needles) and len(prio) < (args.shard_limit // 2):
-                prio.append(sp)
-                prio_set.add(sp)
-        rem_slots = args.shard_limit - len(prio)
-        rest = [sp for sp in compile_shards if sp not in prio_set]
-        step = max(1, len(rest) // max(1, rem_slots))
-        prio.extend(rest[i] for i in range(0, len(rest), step))
-        selected_shards = prio[: args.shard_limit]
-
-    # 4. Compile all shards + generated files via LLVM Clang
-    jobs: list[tuple[Path, Path, bool]] = []
-    shard_objs: list[Path] = []
-    for idx, sp in enumerate(selected_shards):
-        obj = out_obj_dir / f"shard_{idx:04d}_{sp.parent.name}_{sp.stem}.obj"
-        shard_objs.append(obj)
-        jobs.append((sp, obj, True))
-
-    pic_obj = out_obj_dir / "decomp_pic_canon.obj"
-    exp_obj = out_obj_dir / "decomp_dll_exports.obj"
-    static_exp_obj = out_obj_dir / "decomp_static_exports.obj"
-    bridge_obj = out_obj_dir / ("decomp_bridge_portable.obj" if use_portable_bridges else "decomp_bridge.obj")
-    jobs.append((pic_cpp, pic_obj, True))
-    jobs.append((exp_cpp, exp_obj, False))
-    if use_portable_bridges:
-        jobs.append((bridge_cpp, bridge_obj, True))
-    if args.static_lib:
-        jobs.append((static_exp_cpp, static_exp_obj, False))
-    objs = shard_objs + [pic_obj, exp_obj, bridge_obj]
-
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-        gen_flags = NO_COVERAGE_CFLAGS if args.coverage else ()
-        futs = [
-            ex.submit(compile_one, src, obj, args.rebuild, use_pch, out_pch_path, () if use_pch else gen_flags)
-            for src, obj, use_pch in jobs
-        ]
-        done = 0
-        for fut in as_completed(futs):
-            fut.result()
-            done += 1
-            if done % 250 == 0 or done == len(jobs):
-                print(f"[{args.arch}] compiled {done}/{len(jobs)} units ({time.time() - t0:.1f}s)", flush=True)
-
-    if not use_portable_bridges:
-        subprocess.run(
-            [LLVM_CLANGXX, "-c", _rel(bridge_s), "-o", _rel(bridge_obj)],
-            check=True,
-            cwd=str(_root()),
-        )
-
-    rsp_path = out_build_dir / "decomp_objs.rsp"
-    rsp_path.write_text("\n".join(_rel(o) for o in objs) + "\n", encoding="utf-8")
-
+    summary = (f"{len(ps.bodies)} PIC stubs, {len(de.bridge_callees)} bridges, "
+               f"{len(d.table_entries)} dispatch table entries")
     if args.compile_only or args.shard_limit > 0:
-        print(
-            f"Compiled ({args.arch}, portable_bridges={use_portable_bridges}) in {time.time() - t0:.1f}s: "
-            f"{len(selected_shards)} shards, {len(pic_bodies)} PIC stubs, {len(bridge_callees)} bridges, "
-            f"{len(table_entries)} dispatch table entries.",
-            flush=True,
-        )
+        print(f"Compiled ({args.arch}, portable_bridges={ctx.portable_bridges}) in {time.time() - ctx.t0:.1f}s: "
+              f"{o.n_shards} shards, {summary}.", flush=True)
         return
 
-    dll_path = out_build_dir / "svm_decomp_core.dll"
-    if args.complete and not args.static_lib:
-        raise SystemExit("--complete builds the statically fused standalone exe: pass --static-lib")
-    thinlto_linker_flags = [
-        "-flto=thin",
-        "-Xlinker",
-        f"/lldltocache:{_rel(out_build_dir / 'thinlto_cache')}",
-        "-Xlinker",
-        f"/opt:lldltojobs={args.jobs}",
-    ] if (args.thinlto and args.arch == "x86_64") else []
-    link_cmd = [
-        LLVM_CLANGXX,
-        "-shared",
-        "-fuse-ld=lld-link",
-        *thinlto_linker_flags,
-        f"@{_rel(rsp_path)}",
-        "-o",
-        _rel(dll_path),
-    ]
-    if not args.complete:  # the standalone corpus is linked statically into the host executable only
-        res = subprocess.run(link_cmd, capture_output=True, text=True, cwd=str(_root()))
-        if res.returncode != 0:
-            raise RuntimeError(f"Failed linking {dll_path}:\n{res.stderr or res.stdout}")
-        if res.stderr and "duplicate symbol" in res.stderr.lower():
-            raise RuntimeError(f"Unexpected duplicate symbol warning while linking {dll_path}:\n{res.stderr}")
-
-    print(
-        f"Built {dll_path} in {time.time() - t0:.1f}s: "
-        f"{len(shards)} shards, {len(pic_bodies)} PIC stubs, {len(bridge_callees)} bridges, "
-        f"{len(table_entries)} dispatch table entries (small_direct_only={small_direct_count}, 5 PE exports)."
-    )
-    if args.static_lib:
-        def _win_path(p: Path) -> str:
-            s = str(p.resolve())
-            if s.startswith("/mnt/") and len(s) > 6 and s[6] == "/":
-                return f"{s[5].upper()}:{s[6:]}"
-            return _rel(p)
-
-        static_objs = shard_objs + [pic_obj, static_exp_obj, bridge_obj]
-        static_rsp = BUILD_DIR / "decomp_static_objs.rsp"
-        static_rsp.write_text(
-            "\n".join(f'"{_win_path(o)}"' for o in static_objs) + "\n",
-            encoding="utf-8",
-        )
-        static_lib = BUILD_DIR / "svm_decomp_core_static.lib"
-        import shutil
-
-        llvm_lib = shutil.which(LLVM_LIB) or (LLVM_LIB if Path(LLVM_LIB).exists() else None)
-        if llvm_lib:
-            lib_res = subprocess.run(
-                [str(llvm_lib), f"/OUT:{_rel(static_lib)}", f"@{_rel(static_rsp)}"],
-                capture_output=True, text=True, cwd=str(_root()),
-            )
-            if lib_res.returncode != 0:
-                print(f"[win-dll] WARN llvm-lib failed (static RSP still valid): {lib_res.stderr or lib_res.stdout}", flush=True)
-            else:
-                print(f"Built static fusion RSP {static_rsp} and {static_lib}", flush=True)
-        else:
-            print(f"Built static fusion RSP {static_rsp}", flush=True)
+    with log.stage("link") as rec:
+        log.wrote(rec, *stage_link(ctx, o, f"{len(col.shards)} shards, {summary}", d.counts["small_direct"]))
 
 
 if __name__ == "__main__":

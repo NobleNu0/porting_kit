@@ -118,6 +118,24 @@ Written by `sysvmatch.fuse` after every run and read by the next one:
 
 `link_args.rsp` holds one `-Wl,--defsym=__svm_va_X=svm_va_X` per called function that has a body.
 
+## Build manifest (`<build>/build_manifest.json`)
+
+Written by `sysvmatch.build_corpus` into its build directory (`build_win/`, `build_complete/` or
+`build_arm64/`) as each stage ends, so a failed build shows the last stage that finished. `stages` lists them in
+order: `collect`, `scan`, `dispatch`, `supersede`, `pic`, `deobfuscate`, `bridges`, `report` (de-obfuscating
+builds only), `exports`, `compile` and `link` (not with `--compile-only`). Each has:
+
+- `name`;
+- `counts`: what the stage decided, such as `dispatch.entries` and the gate counts, `deobfuscate.deobf_pass`,
+  or `compile.units` and `compile.rebuilt`;
+- `outputs`: each file the stage wrote, relative to the work directory, with its SHA-256;
+- `seconds`.
+
+Apart from `seconds` and `compile.rebuilt`, two builds of the same inputs write the same manifest. Each object
+has a `<obj>.key` file next to it holding the SHA-256 of its source, its flags and the precompiled header it
+includes; an object whose key matches is not compiled again, and generated sources are rewritten only when their
+text changes.
+
 ## De-obfuscation verdicts (`deobf_verdicts.json`)
 
 Written next to the build output by `fuse --deobfuscate` (`build_host/`) and `build_corpus` (its build directory),

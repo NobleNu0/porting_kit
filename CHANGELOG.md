@@ -5,6 +5,12 @@ lines; each such change is listed here, and formats are documented in `sysv_deco
 
 ## Unreleased
 
+### sysv_decomp_kit (`sysvmatch`)
+
+- `build_corpus` runs as stages (roadmap 3.6) and writes `<build>/build_manifest.json`: per stage, its counts
+  and the SHA-256 of each file it wrote. Objects are rebuilt by content key (`<obj>.key`) instead of mtime, so
+  a rerun on the same inputs compiles nothing. Generated output is unchanged.
+
 ## 0.1.0 (2026-12-12)
 
 First tagged version. Roadmap phases 1 to 3 and items 2.1 to 2.6 are done; see `docs/ROADMAP.md` for each

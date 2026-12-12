@@ -511,10 +511,19 @@ link. Each stage becomes unit-testable the way `reconcile_call_arity` is now, ou
 deterministic, and rebuilds can skip unchanged stages by content hash. This is also the form the PE kit
 can reuse.
 
-**Status: started.** `sysvmatch.fuse` (Linux host) is built this way: collect, parse, transform, support TU,
-compile, link args, with `fuse_manifest.json` and per-object content hashes. It reuses `build_corpus`'s
-stage functions (`strip_superseded_defs`, `reconcile_call_arity`, `rewrite_code_ptrs`). Moving
-`build_corpus` itself onto the same stages is still to do (M5).
+**Status: done.** `build_corpus.main` is now a sequence of stage functions over one build context: collect,
+scan, dispatch (the gates), supersede, pic, deobfuscate (which also reconciles arity and rewrites code
+pointers), bridges, report, exports, compile and link. Each stage returns a value instead of setting locals, and
+the pure ones (`bridge_text`, `exports_text`, `select_shards`, `scan_shards`, `collect_pic`) are tested on their
+own in `tests/test_build_corpus.py`. Every stage records its counts and the SHA-256 of each file it wrote in
+`<build>/build_manifest.json` (see FORMATS). Objects are rebuilt by content key (source, flags and PCH), not by
+mtime, and generated sources are rewritten only when they change, so a rerun on the same inputs compiles
+nothing. Before the split, every file the build generates was recorded in five modes (complete, complete
+without de-obfuscation, complete with portable bridges, coverage and a static library, hybrid, and hybrid with
+the diff tier and a static library); the staged build writes the same bytes in all five. CI runs a
+`--compile-only` build of the lifted synthetic corpus twice and checks that the second run compiles nothing
+and records the same manifest. `sysvmatch.fuse` (Linux host) was already built this way and shares the text
+stages (`strip_superseded_defs`, `reconcile_call_arity`, `rewrite_code_ptrs`).
 
 ### 3.7 ARM64 complete corpus (M)
 
