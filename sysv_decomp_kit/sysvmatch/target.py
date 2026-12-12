@@ -23,7 +23,9 @@ Layout fields (all RVAs relative to the ELF's lowest PT_LOAD vaddr, which is map
 Corpus-build fields: ``native_hook_rvas`` (functions the host overrides through ``g_svm_hook_dispatch[i]``),
 ``runtime_hook_vas`` (extra functions the host patches at runtime; never bypassed by direct jumps),
 ``shard_priority`` (stage-dir prefixes, highest first; see build_corpus.collect_shards), ``ctors_csv``,
-``subsystems`` (``[[lo, hi, name], ...]`` RVA ranges used to tag/filter functions in the index).
+``subsystems`` (``[[lo, hi, name], ...]`` RVA ranges used to tag/filter functions in the index),
+``discover_call_targets`` (index direct call/jump targets that no other source lists; default on for standard
+ELFs, off for PS4 images, whose code segments hold inline jump tables).
 
 Standalone fields (``standalone`` object, consumed by extract_guest_data): ``ctors_end_va``,
 ``ctors_sentinel_va``, ``dtors_list_va``, ``fini_flag_va``, ``main_rva``, ``tls_got_slots`` (initial-exec TLS GOT
@@ -153,6 +155,7 @@ class Target:
     shard_priority: list[str] = field(default_factory=list)
     ctors_csv: Path | None = None
     subsystems: list[tuple[int, int, str]] = field(default_factory=list)
+    discover_call_targets: bool | None = None  # None: on for standard ELFs, off for PS4 images
     standalone: StandaloneInfo = field(default_factory=StandaloneInfo)
     source: Path | None = None
     _elf: bytes | None = field(default=None, repr=False)
@@ -249,6 +252,7 @@ def load_target(path: str | os.PathLike[str]) -> Target:
         shard_priority=[str(s) for s in raw.get("shard_priority", [])],
         ctors_csv=opt_path("ctors_csv"),
         subsystems=[(_int(lo), _int(hi), str(nm)) for lo, hi, nm in raw.get("subsystems", [])],
+        discover_call_targets=raw.get("discover_call_targets"),
         source=p,
     )
     sa = raw.get("standalone", {})

@@ -25,13 +25,13 @@ LINUX_X64_CLANG = (
 needs_linux_x64_clang = pytest.mark.skipif(not LINUX_X64_CLANG, reason="needs Linux x86-64 with clang")
 
 
-def build_synthetic_target(work: Path):
+def build_synthetic_target(work: Path, source: str = SYNTH_C, extra_flags: tuple[str, ...] = ()):
     src = work / "synth.c"
-    src.write_text(SYNTH_C, encoding="utf-8")
+    src.write_text(source, encoding="utf-8")
     elf = work / "synth.so"
     subprocess.run(
         ["clang", "-O2", "-fPIC", "-shared", "-fno-stack-protector", "-march=btver2", "-fno-semantic-interposition",
-         "-Wl,--eh-frame-hdr", "-Wl,-Bsymbolic", str(src), "-o", str(elf)],
+         "-Wl,--eh-frame-hdr", "-Wl,-Bsymbolic", *extra_flags, str(src), "-o", str(elf)],
         check=True,
     )
     cfg = {

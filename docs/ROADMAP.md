@@ -20,7 +20,7 @@ any target; nothing here depends on a particular binary.
 | De-obfuscation | no | yes, checked on a sample only |
 | Override bodies | no | yes, manifest with evidence, both build modes |
 | Rewritten (hand-written) bodies | no | no |
-| Corpus fusion, standalone image | link artifacts only (`dx12_port_kit`) | yes (`build_corpus`, `extract_guest_data`) |
+| Corpus fusion, standalone image | link artifacts only (`dx12_port_kit`) | yes: Windows (`build_corpus`, `extract_guest_data`) and Linux (`fuse`, `guest_bundle`), run in CI |
 | Runs in CI | yes | yes |
 
 Done so far (phase 0):
@@ -312,6 +312,18 @@ The four boot-found bugs would have been caught by any standalone run. CI should
   compares with the original shared object loaded normally.
 - This also becomes the harness for 3.4.
 
+**Status: done**, as a separate builder rather than a mode of `build_corpus`. `sysvmatch.fuse` writes
+native ELF objects, and `sysvmatch.guest_bundle` writes a version 2 bundle (generic ELF: data regions,
+standard dynamic relocations, imports by name, init/fini arrays). `svm_standalone_linux.hpp` is the host.
+`tests/test_fuse_standalone.py` runs three libraries: the bare library, one linked with crt start files and a
+stripped one. For each it lifts every function, fuses, compares every call with the original library loaded
+through ctypes, and checks that no guest page is executable. The same tests force a lift fault and a memory
+fault, symbolize both, and record coverage of a fused run.
+
+The runs exposed indexer gaps on standard ELFs, now fixed. PLT stubs with FDEs were indexed as functions.
+Functions without unwind info were missed: crt helpers, `DT_INIT`/`DT_FINI`, `.init_array` entries and call
+targets in stripped files.
+
 ### 3.6 `build_corpus` as staged passes (M)
 
 The script is about 1,900 lines with one long `main`. Split it into stages with a manifest between them:
@@ -319,6 +331,11 @@ collect, gate, supersede, reconcile arity, de-obfuscate, rewrite code pointers, 
 link. Each stage becomes unit-testable the way `reconcile_call_arity` is now, outputs become
 deterministic, and rebuilds can skip unchanged stages by content hash. This is also the form the PE kit
 can reuse.
+
+**Status: started.** `sysvmatch.fuse` (Linux host) is built this way: collect, parse, transform, support TU,
+compile, link args, with `fuse_manifest.json` and per-object content hashes. It reuses `build_corpus`'s
+stage functions (`strip_superseded_defs`, `reconcile_call_arity`, `rewrite_code_ptrs`). Moving
+`build_corpus` itself onto the same stages is still to do (M5).
 
 ### 3.7 ARM64 complete corpus (M)
 

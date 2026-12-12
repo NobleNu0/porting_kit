@@ -54,6 +54,62 @@ struct TlsGotSlot     { uint32_t slot_va; int32_t orig_tpoff; };    // initial-e
 `runtime/include/svm_standalone_image.hpp` loads the bundle. Import GOT slots (GLOB_DAT / JUMP_SLOT) are
 not in the bundle: the host binds them through `StandalonePlatform::bind_imports`.
 
+## Guest data bundle, version 2 (any SysV x86-64 ELF)
+
+Written by `sysvmatch.guest_bundle`, loaded by the same `StandaloneImage::load` (it dispatches on `version`).
+Version 1 describes one PS4-shaped image; version 2 describes a standard ELF: every non-executable PT_LOAD is a
+data region, and the dynamic relocations are RELATIVE records or imports by name. Little-endian; a 152-byte
+header, then 16-byte-aligned payloads.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `magic`, `version` | `char[4]`, `u32` | `"SVGD"`, `2` |
+| `default_image_base`, `mapped_size` | `u64, u64` | Map address; highest PT_LOAD end, 64 KiB aligned. |
+| `region_count`, `relative_count`, `import_count`, `jt_slice_count` | `u32 x4` | Record counts. |
+| `init_array_va`, `init_array_count`, `fini_array_va`, `fini_array_count` | `u32 x4` | `DT_INIT_ARRAY` / `DT_FINI_ARRAY`. |
+| `init_func_va`, `fini_func_va` | `u32 x2` | `DT_INIT` / `DT_FINI` (0: none). |
+| `code_lo`, `code_hi` | `u32 x2` | Executable range. Never mapped, except jump-table slices. |
+| `regions_off`, `relative_off`, `imports_off`, `jt_table_off`, `jt_data_off`, `strings_off` | `u64 x6` | Payload offsets. |
+| `image_sha256` | `u8[32]` | SHA-256 of the source ELF. |
+
+Records:
+
+```c
+struct DataRegion  { uint32_t va, filesz, memsz, prot; uint64_t file_off; };  // prot: 1 read, 2 write
+struct RelRelative { uint32_t r_off, r_add; };            // *(u64*)(base + r_off) = base + r_add
+struct ImportSlot  { uint32_t slot_va, name_off; int32_t addend; uint16_t type, flags; };  // flags: 1 weak
+struct JumpTableSlice { uint32_t va, size, data_off, reserved; };
+```
+
+- RELATIVE records come from `R_X86_64_RELATIVE`, `DT_RELR`, and `R_X86_64_64` / `GLOB_DAT` / `JUMP_SLOT`
+  against symbols the image defines. Relocations against undefined symbols become imports, resolved by
+  `StandalonePlatform::resolve_import(name, weak)`; an unresolved weak import is 0. Imports bind eagerly.
+- Guest TLS (`PT_TLS`) is rejected for now.
+- After `attach_func_table`, every RELATIVE slot that pointed into `[code_lo, code_hi)` points at the corpus'
+  native function. `unresolved_code_relocs` lists the ones that have none. `run_init_array` runs `DT_INIT`
+  and then `.init_array`. It refuses to run anything if one entry has no native function. `run_fini_array`
+  runs `.fini_array` in reverse and then `DT_FINI`.
+- No page of the image is executable. Read-only regions are read-only, and writable regions are read-write.
+  Where the two share a page, it is read-write.
+
+`runtime/include/svm_standalone_linux.hpp` is a Linux host for it. It maps the image with
+`MAP_FIXED_NOREPLACE`, resolves imports with `dlsym` and installs the fault reporter.
+
+## Fusion manifest (`build_host/fuse_manifest.json`)
+
+Written by `sysvmatch.fuse` after every run and read by the next one:
+
+- `files`: the shard files in collection order.
+- `defined`: the number of functions with a body.
+- `missing`: called functions without a body. Each gets a stub that raises lift fault 4.
+- `plt_trampolines`: PLT stub VA mapped to the GOT slot it jumps through.
+- `transform`: definitions dropped and call sites widened.
+- `overrides`: the admission report.
+- `objects`: per object, the SHA-256 of its source text and its flags. An object whose entry matches is not
+  rebuilt; `rebuilt_objects` counts the ones that were.
+
+`link_args.rsp` holds one `-Wl,--defsym=__svm_va_X=svm_va_X` per called function that has a body.
+
 ## Verification ledger (`verification_ledger` table, `verified_ledger.json`)
 
 One row per function that has evidence. Besides the verifier's own fields (`tier`, `kill_rate`, `test_count`,

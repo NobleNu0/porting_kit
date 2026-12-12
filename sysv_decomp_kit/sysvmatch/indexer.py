@@ -4,7 +4,13 @@ Function boundaries come from, in order of trust:
   1. ``.eh_frame`` FDEs located through PT_GNU_EH_FRAME (present in stripped release builds, PS4 included),
   2. ``.symtab`` STT_FUNC symbols when section headers survive,
   3. an optional CSV (``--functions-csv`` with ``va,size`` hex/int columns) for functions without unwind info
-     (e.g. ``.ctors`` initializers recovered by recover_ctors).
+     (e.g. ``.ctors`` initializers recovered by recover_ctors),
+  4. entry points with no size: ``.symtab`` functions of size 0, code pointers in RELATIVE relocations
+     (``.init_array``, function tables) and ``DT_INIT``/``DT_FINI``. Each one that is not inside a known function
+     runs to the next known start (source ``symtab0``, ``reloc`` or ``dynamic``),
+  5. direct ``call``/``jmp`` targets outside every known function (source ``call``; target ``discover_call_targets``),
+     found again from each new function until nothing new appears.
+PLT stubs (``.plt``, ``.plt.got``, ``.plt.sec``) are not functions even when the linker gave them FDEs.
 
 The index records size buckets, code hashes, the direct-call graph (``call rel32``), Tarjan SCCs with
 bottom-up DAG depth (lift leaves first), PLT call counts (target ``plt_csv``), candidate vtables (runs of
@@ -27,6 +33,24 @@ from sysvmatch import target as _T
 
 PT_DYNAMIC, PT_GNU_EH_FRAME, PT_SCE_DYNLIBDATA = 2, 0x6474E550, 0x61000000
 DT_RELA, DT_RELASZ, DT_SCE_RELA, DT_SCE_RELASZ = 7, 8, 0x6100002F, 0x61000031
+DT_INIT, DT_FINI = 12, 13
+_PLT_HEADS = (b"\xff\x25", b"\xff\x35", b"\xf2\xff\x25", b"\x68")
+
+
+def plt_like(code: bytes) -> bool:
+    """True for a PLT range: every 16- or 8-byte entry starts with a PLT instruction (after an optional endbr64)."""
+
+    def heads(step: int) -> bool:
+        for i in range(0, len(code), step):
+            e = code[i : i + step]
+            if e[:4] == b"\xf3\x0f\x1e\xfa":
+                e = e[4:]
+            if not e.startswith(_PLT_HEADS):
+                return False
+        return True
+
+    n = len(code)
+    return n >= 8 and ((n % 16 == 0 and heads(16)) or (n % 8 == 0 and heads(8)))
 
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
@@ -201,7 +225,7 @@ def _cie_fde_encoding(elf: bytes, cie_fo: int) -> int:
 
 
 def symtab_functions(t: _T.Target) -> dict[int, tuple[int, str]]:
-    """{rva: (size, name)} from .symtab STT_FUNC (empty when section headers are stripped)."""
+    """{rva: (size, name)} from .symtab (else .dynsym) STT_FUNC (empty without section headers); size may be 0."""
     elf = t.elf_bytes
     e_shoff = struct.unpack_from("<Q", elf, 40)[0]
     e_shentsize, e_shnum = struct.unpack_from("<HH", elf, 58)
@@ -209,13 +233,13 @@ def symtab_functions(t: _T.Target) -> dict[int, tuple[int, str]]:
         return {}
     secs = [struct.unpack_from("<IIQQQQIIQQ", elf, e_shoff + i * e_shentsize) for i in range(e_shnum)]
     out: dict[int, tuple[int, str]] = {}
-    for s in secs:
-        if s[1] != 2:  # SHT_SYMTAB
+    for s in sorted(secs, key=lambda s: s[1] == 2):  # SHT_DYNSYM first, so SHT_SYMTAB names win
+        if s[1] not in (2, 11):
             continue
         strtab = secs[s[6]]
         for k in range(s[5] // 24):
             st_name, st_info, _oth, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", elf, s[4] + k * 24)
-            if (st_info & 0xF) == 2 and st_value and st_size and st_shndx:
+            if (st_info & 0xF) == 2 and st_value and st_shndx:  # size 0: sized later from the next start
                 end = elf.index(b"\x00", strtab[4] + st_name)
                 out[st_value - t.base_vaddr] = (st_size, elf[strtab[4] + st_name : end].decode("utf-8", "replace"))
     return out
@@ -250,6 +274,88 @@ def relative_relocs(t: _T.Target) -> list[tuple[int, int]]:
         if (r_info & 0xFFFFFFFF) == 8:
             out.append((r_off - t.base_vaddr, r_add - t.base_vaddr))
     return out
+
+
+def dynamic_entry_points(t: _T.Target) -> list[int]:
+    """DT_INIT / DT_FINI RVAs (standard ELF dynamic section)."""
+    elf = t.elf_bytes
+    dyn = next((p for p in _phdrs(elf) if p[0] == PT_DYNAMIC), None)
+    if dyn is None:
+        return []
+    out = []
+    for pos in range(dyn[2], dyn[2] + dyn[4], 16):
+        tag, val = struct.unpack_from("<QQ", elf, pos)
+        if tag == 0:
+            break
+        if tag in (DT_INIT, DT_FINI) and val:
+            out.append(val - t.base_vaddr)
+    return out
+
+
+def size_entry_points(found: dict[int, tuple[int, str, str]], entries: dict[int, tuple[str, str]],
+                      code_end: int) -> dict[int, tuple[int, str, str]]:
+    """Give each sizeless entry (rva -> (name, source)) the range up to the next known start; drop entries that
+    fall inside a known function."""
+    import bisect
+
+    sized = {va: v for va, v in found.items() if v[0] > 0}
+    starts = sorted(sized)
+    out = dict(sized)
+    all_starts = sorted(set(starts) | set(entries))
+    for va, (name, source) in sorted(entries.items()):
+        if va in sized:
+            continue
+        i = bisect.bisect_right(starts, va) - 1
+        if i >= 0 and starts[i] <= va < starts[i] + sized[starts[i]][0]:
+            continue
+        j = bisect.bisect_right(all_starts, va)
+        end = all_starts[j] if j < len(all_starts) else code_end
+        if end > va:
+            out[va] = (min(end, code_end) - va, name, source)
+    return out
+
+
+def _stub_jump(b: bytes) -> bool:
+    """`[endbr64] [bnd] jmp [rip+disp32]`: a PLT entry, not a function."""
+    i = 4 if b[:4] == b"\xf3\x0f\x1e\xfa" else 0
+    i += 1 if b[i : i + 1] == b"\xf2" else 0
+    return b[i : i + 2] == b"\xff\x25"
+
+
+def discover_call_targets(t: _T.Target, base: dict[int, tuple[int, str, str]], entries: dict[int, tuple[str, str]],
+                          code_lo: int, code_end: int, rounds: int = 16) -> dict[int, tuple[int, str, str]]:
+    """Add direct call/jmp targets that no known function contains, re-sizing the estimated ranges each round."""
+    import bisect
+
+    from capstone import CS_ARCH_X86, CS_MODE_64, Cs
+
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    found = size_entry_points(base, entries, code_end)
+    base_starts = sorted(base)
+    scanned: dict[int, int] = {}
+    for _ in range(rounds):
+        added: dict[int, tuple[str, str]] = {}
+        for va, (sz, _name, _src) in found.items():
+            if scanned.get(va) == sz:
+                continue
+            scanned[va] = sz
+            for insn in md.disasm(t.read(va, sz) or b"", va):
+                if insn.mnemonic not in ("call", "jmp") or not insn.op_str.startswith("0x"):
+                    continue
+                tgt = int(insn.op_str, 16)
+                if not (code_lo <= tgt < code_end) or va <= tgt < va + sz or tgt in found or tgt in entries:
+                    continue
+                i = bisect.bisect_right(base_starts, tgt) - 1
+                if i >= 0 and base_starts[i] <= tgt < base_starts[i] + base[base_starts[i]][0]:
+                    continue
+                if _stub_jump(t.read(tgt, 16) or b""):
+                    continue
+                added.setdefault(tgt, (f"sub_{tgt:08x}", "call"))
+        if not added:
+            break
+        entries = {**entries, **added}
+        found = size_entry_points(base, entries, code_end)
+    return found
 
 
 def iterative_tarjan_scc(nodes: list[int], adj: dict[int, list[int]]) -> tuple[dict[int, int], list[list[int]]]:
@@ -320,6 +426,22 @@ def build_index(t: _T.Target, functions_csv: Path | None = None, out: Path | Non
                 sz = int(str(row["size"]), 0)
                 found.setdefault(va, (sz, row.get("name") or f"sub_{va:08x}", "csv"))
     found = {va: v for va, v in found.items() if lay.code_start <= va < lay.code_end}
+    found = {va: v for va, v in found.items() if not (v[0] and plt_like(t.read(va, v[0]) or b""))}
+    entries: dict[int, tuple[str, str]] = {va: (v[1], "symtab0") for va, v in found.items() if v[0] == 0}
+    for _off, add in relative_relocs(t):
+        if lay.code_start <= add < lay.code_end and add not in found:
+            entries.setdefault(add, (f"sub_{add:08x}", "reloc"))
+    for va in dynamic_entry_points(t):
+        if lay.code_start <= va < lay.code_end and va not in found:
+            entries.setdefault(va, (f"sub_{va:08x}", "dynamic"))
+    discover = t.discover_call_targets
+    if discover is None:
+        discover = not any(p[0] == PT_SCE_DYNLIBDATA for p in _phdrs(elf))
+    base = {va: v for va, v in found.items() if v[0] > 0}
+    if discover:
+        found = discover_call_targets(t, base, entries, lay.code_start, lay.code_end)
+    else:
+        found = size_entry_points(base, entries, lay.code_end)
 
     ctor_vas: set[int] = set()
     if t.ctors_csv is not None and t.ctors_csv.exists():

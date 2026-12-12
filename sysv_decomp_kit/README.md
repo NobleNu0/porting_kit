@@ -14,7 +14,7 @@ that runs the recompiled corpus with **no original machine code mapped**.
 
 | Stage | Module | What it does |
 |---|---|---|
-| Index | `indexer` | FDEs from `.eh_frame_hdr` (works on stripped release builds), `.symtab`, optional CSV; direct-call graph, Tarjan SCCs + DAG depth, PLT call counts, candidate vtables, empty verification ledger. |
+| Index | `indexer` | FDEs from `.eh_frame_hdr` (works on stripped release builds), `.symtab`/`.dynsym`, optional CSV, then entry points without unwind info (code pointers in relocations, `DT_INIT`/`DT_FINI`, direct call targets); PLT stubs are skipped. Direct-call graph, Tarjan SCCs + DAG depth, PLT call counts, candidate vtables, empty verification ledger. |
 | Lift | `lifter` | CFG -> freestanding C++20 (`svm_runtime.hpp`): SSE/AVX1/YMM, BMI1, jump tables, `xmm`/`xmm2`/`i128` return kinds, canary elision, `returns_twice` callees, ABI-signature-driven call prototypes. |
 | Prove | `smt_prover` | Binary-vs-binary Z3 equivalence for small acyclic pure leaves (`smt_bin_equiv`). |
 | Execute | `sandbox/` + `sandbox_client` | Single-address-space Linux oracle: original image and candidate object share memory, TLS (`ARCH_SET_FS`), MXCSR, callee-saved sentinels, 256 mock call slots, dirty-page write tracking. |
@@ -24,7 +24,8 @@ that runs the recompiled corpus with **no original machine code mapped**.
 | Complete | `lift_complete` | Lifts and `-Werror`-compiles every function that still has no C++ body (tier `lifted_unverified`, no ledger writes). |
 | Audit | `audit_lifter` | Binary-only CFG audit: jump-table resolution that depends on register dataflow or on the table-base register, dynamic `rsp`, unresolved computed jumps. `--shards` reports stale bodies and writes their VAs for a re-lift. |
 | Fuse | `build_corpus`, `overrides` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). Re-lifts and rewrites listed in `shards/overrides/overrides.json` replace stale bodies (hybrid builds admit only proven ones). `--complete` builds the standalone corpus and widens call sites to each callee's stack arity. Lifted code names its faults (`SVM_LIFT_FAULT`). |
-| Standalone | `extract_guest_data`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle (rodata, RW, jump-table slices, relocations, TLS GOT, ctor anchors) + header-only loader that maps it with zero executable guest pages, and a fault reporter for Linux and Windows. |
+| Standalone | `extract_guest_data`, `guest_bundle`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle + header-only loader that maps it with zero executable guest pages, and a fault reporter for Linux and Windows. Version 1 (`extract_guest_data`) is PS4-shaped; version 2 (`guest_bundle`) takes any SysV ELF: data regions, RELATIVE relocations, imports by name, init/fini arrays. |
+| Fuse (Linux) | `fuse`, `runtime/include/svm_standalone_linux.hpp` | The corpus as native ELF objects for the machine it runs on, in stages with a manifest (unchanged objects are not rebuilt): dispatch table, native code pointers, PLT trampolines through the GOT, named stubs for missing functions, `--defsym` direct calls. The header maps a version 2 bundle and runs it. |
 | Observe | `coverage`, `symbolize` | `build_corpus --coverage` records which guest functions a run executed; `coverage merge` combines runs and `batch_runner`/`lift_complete --coverage` work on executed functions first. `symbolize` maps fault logs to guest functions, shards and ledger entries. |
 
 Verification tiers and gates follow [decomp_kit/docs/METHODOLOGY.md](../decomp_kit/docs/METHODOLOGY.md);
@@ -53,6 +54,26 @@ python3 -m sysvmatch.audit_lifter --shards --emit-va-file stale.txt   # after an
 python3 -m sysvmatch.lift_complete --va-file stale.txt --out-dir "$WORK/shards/complete_overrides"
 SYSVMATCH_WIN_CLANGXX=clang++ python3 -m sysvmatch.build_corpus --complete --static-lib --thinlto
 python3 -m sysvmatch.extract_guest_data
+```
+
+A standard ELF (a shared library or PIE) can also run as a native Linux host. Lift every function, then fuse:
+
+```bash
+python3 -m sysvmatch.fuse --complete [--coverage]               # $WORK/build_host/obj/*.o + link_args.rsp
+python3 -m sysvmatch.guest_bundle --complete                    # $WORK/build_host/svm_guest_data.bin
+clang++ main.cpp $WORK/build_host/obj/*.o @$WORK/build_host/link_args.rsp -ldl -o host
+```
+
+`main.cpp` includes `svm_standalone_linux.hpp`. `Standalone::start(bundle)` maps the data, remaps code pointers
+and runs the initializers; `svm_lookup_func(va)` returns a guest function's native body. The fusion test
+(`tests/test_fuse_standalone.py`) is a complete example.
+
+Diagnose and track:
+
+```bash
+python3 -m sysvmatch.coverage merge run1.txt run2.txt --out "$WORK/reports/live_coverage.json"
+python3 -m sysvmatch.symbolize fault.log --binary ./host         # guest function, shard, ledger entry
+python3 -m sysvmatch.progress                                    # body kind by evidence
 ```
 
 `build_corpus` drives a COFF-targeting clang (`$SYSVMATCH_WIN_CLANGXX`, e.g. LLVM for Windows from WSL)

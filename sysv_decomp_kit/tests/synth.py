@@ -170,3 +170,60 @@ __asm__(
     ".att_syntax prefix\n"
 );
 """
+
+
+# A second synthetic library for the standalone fusion test: data that points at code (a function-pointer table,
+# a GOT entry, a code address built with lea, .init_array), data that points at data, an import through the PLT,
+# writable globals, a jump table in .rodata and the fault paths.
+FUSE_C = r"""
+#include <stdint.h>
+#include <string.h>
+#define API __attribute__((noinline, visibility("default")))
+
+typedef uint64_t (*binop)(uint64_t, uint64_t);
+
+API uint64_t add_mix(uint64_t a, uint64_t b) { return (a + 3 * b) ^ (a >> 7); }
+API uint64_t mul2(uint64_t a, uint64_t b) { return a * b * 2u; }
+__attribute__((noinline, used)) static uint64_t sub_x(uint64_t a, uint64_t b) { return a - b + 11u; }
+
+binop const g_ops[3] = { add_mix, mul2, sub_x };
+API uint64_t apply_op(uint32_t i, uint64_t a, uint64_t b) { return g_ops[i % 3u](a, b); }
+
+API uint64_t apply_pick(uint32_t i, uint64_t a, uint64_t b) {
+    binop volatile f = (i & 1u) ? sub_x : mul2;
+    return f(a, b);
+}
+
+/* Exported, so the compiler keeps the pointers (RELATIVE relocations to .rodata) instead of a relative table. */
+const char* const g_names[3] = { "alpha", "be", "gamma!" };
+API uint64_t name_len(uint32_t i) { return strlen(g_names[i % 3u]) * 10u + i; }
+
+/* The volatile read keeps the constructor from being evaluated at compile time. */
+static volatile uint64_t g_bias = 3u;
+static uint64_t g_seed;
+uint64_t g_counter;
+__attribute__((constructor)) static void init_seed(void) { g_seed = 0x5eedu + g_bias; }
+API uint64_t bump(uint64_t by) { g_counter += by; return g_counter ^ g_seed; }
+
+API int32_t dispatch(uint32_t op, int32_t a, int32_t b) {
+    switch (op) {
+        case 0: return a + b;
+        case 1: return a - b;
+        case 2: return a * b;
+        case 3: return a & b;
+        case 4: return a | b;
+        case 5: return a ^ b;
+        case 6: return a << (b & 7);
+        default: return -1;
+    }
+}
+
+API double lerp(double a, double b, double t) { return a + (b - a) * t; }
+
+API uint64_t trap_if(uint64_t x) {
+    if (x == 42) __builtin_trap();
+    return x * 7;
+}
+
+API uint64_t poke(uint64_t addr) { *(volatile uint64_t*)addr = 1; return 0; }
+"""
