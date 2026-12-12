@@ -9,10 +9,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from liftcore import ledger as _core
+from liftcore import tiers as _tiers
 from x64match.config import get_active_config
 
-VERIFIED_WIN64_TIERS = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
-TIER_RANK = {"diff_win64": 1, "diff_win64_linked": 2, "smt_bin_equiv": 3}
+VERIFIED_WIN64_TIERS = _tiers.WIN64_EVIDENCE
+TIER_RANK = {t: _tiers.rank(t) for t in VERIFIED_WIN64_TIERS}
 
 
 @dataclass
@@ -28,12 +30,11 @@ class LedgerRecord:
     suite: str
     cases_run: int = 0
     verified_at: str = ""
-
-
-def _format_json_rows(rows: list[dict[str, Any]]) -> str:
-    if len(rows) > 500:
-        return "[\n" + ",\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n]\n"
-    return json.dumps(rows, indent=2) + "\n"
+    # Provenance (liftcore.tiers): what the body is, and what it was compared with.
+    body_kind: str = "lifted"
+    evidence: str = ""  # empty: the tier
+    reference: str = "original"
+    rewrite_group: str = ""
 
 
 class StagedLedger:
@@ -86,7 +87,7 @@ class StagedLedger:
         if stage_path is None:
             return
         stage_path.parent.mkdir(parents=True, exist_ok=True)
-        stage_path.write_text(_format_json_rows([asdict(r) for r in self.records]), encoding="utf-8")
+        stage_path.write_text(_core.format_rows([asdict(r) for r in self.records]), encoding="utf-8")
 
 
 def commit_staged_files(
@@ -108,13 +109,7 @@ def commit_staged_files(
     if ledger_path is None:
         ledger_path = (cfg.ledger_path if (cfg and cfg.ledger_path) else db_path.parent / "verified_ledger.json")
 
-    existing: dict[str, dict[str, Any]] = {}
-    if ledger_path.exists():
-        try:
-            for e in json.loads(ledger_path.read_text(encoding="utf-8")):
-                existing[e["rva"].lower()] = e
-        except Exception:
-            existing = {}
+    existing = _core.load_json_ledger(ledger_path, "rva")
 
     staged_all: list[dict[str, Any]] = []
     for sp in stage_paths:
@@ -130,6 +125,11 @@ def commit_staged_files(
         tier = rec["tier"]
         if tier not in VERIFIED_WIN64_TIERS:
             raise ValueError(f"Unsupported tier in staged ledger: {tier}")
+        rec.setdefault("body_kind", "lifted")
+        rec["evidence"] = rec.get("evidence") or tier
+        rec.setdefault("reference", "original")
+        rec.setdefault("rewrite_group", "")
+        _tiers.check_commit(rec["symbol"], rec["body_kind"], rec["evidence"], None, allowed=VERIFIED_WIN64_TIERS)
         rva_key = rec["rva"].lower()
         prev = existing.get(rva_key)
         if prev and TIER_RANK.get(prev.get("tier", ""), 0) > TIER_RANK[tier]:
@@ -147,6 +147,10 @@ def commit_staged_files(
             1 if rec.get("norm_asm_match") else 0,
             rec["verified_at"],
             rec["suite"],
+            rec["body_kind"],
+            rec["evidence"],
+            rec["reference"],
+            rec["rewrite_group"],
         ))
         fn_rows.append((rec["symbol"], tier, f"runner_ledger:{rec['suite']}", rva_int))
 
@@ -167,11 +171,13 @@ def commit_staged_files(
             )
             """
         )
+        _core.ensure_provenance_columns(conn)
         conn.executemany(
             """
             INSERT OR REPLACE INTO verification_ledger
-            (rva, tier, symbol, src_sha256, pe_sha256, compiler_flags, norm_asm_match, verified_at, suite)
-            VALUES (?,?,?,?,?,?,?,?,?)
+            (rva, tier, symbol, src_sha256, pe_sha256, compiler_flags, norm_asm_match, verified_at, suite,
+             body_kind, evidence, reference, rewrite_group)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             ledger_rows,
         )
@@ -183,7 +189,5 @@ def commit_staged_files(
     finally:
         conn.close()
 
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    ordered = sorted(existing.values(), key=lambda r: int(r["rva"], 16))
-    ledger_path.write_text(_format_json_rows(ordered), encoding="utf-8")
+    _core.write_json_ledger(ledger_path, existing.values(), "rva")
     return len(ledger_rows)

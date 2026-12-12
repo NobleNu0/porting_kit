@@ -9,3 +9,11 @@ binary is baked into the package.
 """
 
 __version__ = "0.1.0"
+
+try:
+    import liftcore  # noqa: F401
+except ImportError:  # run from a checkout: the shared core sits next to this kit (or: pip install -e liftcore)
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    _sys.path.append(str(_Path(__file__).resolve().parents[2] / "liftcore"))

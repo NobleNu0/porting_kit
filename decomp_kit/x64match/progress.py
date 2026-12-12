@@ -5,6 +5,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from liftcore.ledger import ensure_provenance_columns
+from liftcore.progress import format_provenance, provenance
+
 WIN64_TIERS = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
 
@@ -116,6 +119,12 @@ def show_progress(db_path: Path, *, show_all: bool = False) -> dict[str, Any]:
                 "SELECT status, COUNT(*), COALESCE(SUM(size),0) FROM functions GROUP BY status ORDER BY status"
             ).fetchall():
                 print(f"  {st_k:18s}: {sb:10,d} B | {cnt:7,d} fns")
+        ensure_provenance_columns(conn)
+        conn.commit()
+        st["provenance"] = provenance(conn, addr="rva")
+        print("\n=== Body kind by evidence (ledger) ===")
+        for ln in format_provenance(st["provenance"]):
+            print(f"  {ln}" if ln else "")
         return st
     finally:
         conn.close()

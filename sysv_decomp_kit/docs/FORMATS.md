@@ -233,6 +233,11 @@ kill rate of at least 0.85. `src_sha256` is the hash of the exact file the evide
 admitted only when the hash of its file matches. `python -m sysvmatch.progress` prints the body-kind by evidence
 matrix.
 
+The vocabulary, the provenance columns, the JSON writer and the matrix live in `liftcore` (`tiers`, `ledger`,
+`progress`), which the PE kit uses too: its ledger (`rva`, `pe_sha256`) carries the same four columns, with
+`diff_win64`, `diff_win64_linked` or `smt_bin_equiv` as evidence. `verified_ledger.json` is sorted by address and
+written atomically; above 500 rows it holds one row per line.
+
 ## Override manifest (`shards/overrides/overrides.json`)
 
 ```json

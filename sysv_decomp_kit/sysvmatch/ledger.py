@@ -16,46 +16,24 @@ A report item may set all four; `evidence` defaults to the item's `tier`, the re
 Usage: python -m sysvmatch.ledger <index.sqlite> <report.json> <target.elf>
 """
 
-import hashlib
 import json
 import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
-BODY_KINDS = ("lifted", "deobfuscated", "rewritten")
-EVIDENCE_KINDS = ("diff_sysv", "diff_sysv_linked", "smt_bin_equiv", "obj_identical", "parity", "parity_recorded", "none")
-# Proofs that involve no test cases, so no mutation kill rate.
-PROOF_EVIDENCE = frozenset({"obj_identical"})
-MIN_KILL_RATE = 0.85
+from liftcore import ledger as _core
+from liftcore import tiers as _tiers
+from liftcore.ledger import PROVENANCE_COLUMNS, sha256_file  # noqa: F401  (re-exported)
+from liftcore.tiers import BODY_KINDS, MIN_KILL_RATE, PROOF_EVIDENCE  # noqa: F401  (re-exported)
 
-# Columns added after the original schema: (name, declaration). ensure_ledger_schema adds missing ones.
-PROVENANCE_COLUMNS = (
-    ("body_kind", "TEXT NOT NULL DEFAULT 'lifted'"),
-    ("evidence", "TEXT NOT NULL DEFAULT ''"),
-    ("reference", "TEXT NOT NULL DEFAULT 'original'"),
-    ("rewrite_group", "TEXT NOT NULL DEFAULT ''"),
-)
-
-
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+EVIDENCE_KINDS = (*_tiers.SYSV_EVIDENCE, "none")
 
 
 def ensure_ledger_schema(conn: sqlite3.Connection) -> None:
     """Add the provenance columns to a ledger created before they existed (rows keep lifted/original)."""
-    have = {r[1] for r in conn.execute("PRAGMA table_info(verification_ledger)")}
-    for name, decl in PROVENANCE_COLUMNS:
-        if name not in have:
-            conn.execute(f"ALTER TABLE verification_ledger ADD COLUMN {name} {decl}")
-    conn.execute("UPDATE verification_ledger SET evidence = tier WHERE evidence = ''")
+    _core.ensure_provenance_columns(conn)
 
 
 def _item_row(item: dict, root: str, bin_sha: str, now_iso: str, suite: str, src_sha_cache: dict) -> dict:
@@ -64,13 +42,8 @@ def _item_row(item: dict, root: str, bin_sha: str, now_iso: str, suite: str, src
     tier = item["tier"]
     evidence = item.get("evidence") or tier
     body_kind = item.get("body_kind", "lifted")
-    if body_kind not in BODY_KINDS:
-        raise RuntimeError(f"Unknown body_kind {body_kind!r} for {item.get('func_name')}")
-    if evidence not in EVIDENCE_KINDS or evidence == "none":
-        raise RuntimeError(f"Refusing to commit {item.get('func_name')} without verified evidence ({evidence!r})")
     kill_rate = float(item.get("kill_rate", 0.0))
-    if evidence not in PROOF_EVIDENCE and kill_rate < MIN_KILL_RATE:
-        raise RuntimeError(f"Refusing to commit {item.get('func_name')}: kill_rate {kill_rate} < {MIN_KILL_RATE}")
+    _tiers.check_commit(item.get("func_name"), body_kind, evidence, kill_rate, allowed=EVIDENCE_KINDS)
     src_rel = item["src_file"]
     src_abs = src_rel if os.path.isabs(src_rel) else os.path.join(root, src_rel)
     src_sha = src_sha_cache.get(src_abs)
@@ -109,14 +82,7 @@ def commit_report(db_path: str, report: dict, bin_path: str, root: str) -> int:
     src_sha_cache: dict[str, str] = {}
     rows = [_item_row(item, root, bin_sha, now_iso, suite, src_sha_cache) for item in report.get("results", [])]
 
-    ledger_dict: dict[str, dict] = {}
-    if os.path.exists(ledger_json_path):
-        try:
-            with open(ledger_json_path, "r", encoding="utf-8") as lf:
-                for entry in json.load(lf):
-                    ledger_dict[entry["va"].lower()] = entry
-        except Exception:
-            ledger_dict = {}
+    ledger_dict = _core.load_json_ledger(Path(ledger_json_path), "va")
 
     cols = ("va", "func_name", "tier", "status", "src_file", "src_sha256", "bin_sha256", "compiler_flags",
             "max_ulp", "kill_rate", "test_count", "verified_at", "body_kind", "evidence", "reference", "rewrite_group")
@@ -137,14 +103,7 @@ def commit_report(db_path: str, report: dict, bin_path: str, root: str) -> int:
 
     for r in rows:
         ledger_dict[r["va"]] = {k: v for k, v in r.items() if not k.startswith("_")}
-    ordered = sorted(ledger_dict.values(), key=lambda r: int(r["va"], 16))
-    tmp_json_path = ledger_json_path + ".tmp"
-    with open(tmp_json_path, "w", encoding="utf-8") as lf:
-        if len(ordered) > 5000:
-            json.dump(ordered, lf, separators=(",", ":"))
-        else:
-            json.dump(ordered, lf, indent=2)
-    os.replace(tmp_json_path, ledger_json_path)
+    _core.write_json_ledger(Path(ledger_json_path), ledger_dict.values(), "va")
     return len(rows)
 
 

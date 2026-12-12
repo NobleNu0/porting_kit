@@ -11,6 +11,8 @@ A self-contained, binary-agnostic monorepo combining:
 
 - `decomp_kit/` — Python package (`x64match`) + native C++20 sandbox (`win64_sandbox.cpp`) + synthetic-PE end-to-end verification test (`decomp_kit/tests/test_end_to_end.py`). See [decomp_kit/README.md](decomp_kit/README.md) and [decomp_kit/docs/METHODOLOGY.md](decomp_kit/docs/METHODOLOGY.md).
 - `sysv_decomp_kit/`: Python package (`sysvmatch`), native sandbox (`sysvmatch/sandbox/`), header-only runtime and standalone loader (`sysvmatch/runtime/include/`), and an end-to-end test on a synthetic ELF (`sysv_decomp_kit/tests/test_end_to_end.py`). See [sysv_decomp_kit/README.md](sysv_decomp_kit/README.md) and [sysv_decomp_kit/docs/FINDINGS.md](sysv_decomp_kit/docs/FINDINGS.md).
+- `liftcore/`: the shared core both kits import (body kinds, evidence tiers, the verification ledger, progress). A
+  checkout needs no install; to install the kits, `pip install -e liftcore` first. See [liftcore/README.md](liftcore/README.md).
 - `dx12_port_kit/` — CMake + Clang/lld-link + Rust workspace + PowerShell build bootstrap (`scripts/build_win64.ps1`) + host FFI & generator tests (`tests/test_host_prep.cpp`, `tests/test_gen_link_artifacts.py`). See [dx12_port_kit/README.md](dx12_port_kit/README.md).
 
 ## Quick Verification
@@ -27,6 +29,9 @@ python3 -u decomp_kit/tests/test_no_undefined_globals.py
 # 1b. SysV ELF kit (Linux / WSL x86-64 with clang: synthetic ELF index, lift, sandbox diff, mutation)
 python3 -m pip install -r sysv_decomp_kit/requirements.txt
 (cd sysv_decomp_kit && python3 -m pytest -q tests)
+
+# 1c. The shared core
+python3 -m pytest -q liftcore/tests
 
 # 2. Rust Asset Crates (x64port-formats, x64port-assets)
 cd dx12_port_kit/rust
