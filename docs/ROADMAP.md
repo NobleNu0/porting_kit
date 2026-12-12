@@ -306,6 +306,13 @@ Add `sysvmatch.recover_symbols` with the target-independent sources:
 
 Document the file's schema in `docs/FORMATS.md`. The PE kit gets the MSVC RTTI equivalent in phase 4.
 
+**Status: done** (`sysvmatch.recover_symbols`). Typeinfo objects are found by their vtable pointer: by import name
+when the image has one, else by shape. Slots are owned by the most basic class whose primary vtable has the same
+function there; a slot whose function calls `operator delete`, after one that does not, marks the destructor pair.
+Field layouts come from accesses through `this` (and its register copies) in the class's own methods; the width
+is the widest access. De-obfuscation annotates fields in constructors and destructors as well as virtual
+functions. `tests/test_recover_symbols.py` recovers a stripped, hidden-visibility C++ library.
+
 ### Exit criteria
 
 - In a build of the synthetic corpus, every de-obfuscated body has `obj_identical`, SMT or differential
@@ -314,7 +321,7 @@ Document the file's schema in `docs/FORMATS.md`. The PE kit gets the MSVC RTTI e
   most functions (it changes the code), tier `diff` keeps it in all but one.
 - A deliberately wrong pass is caught, attributed to itself, and quarantined, in a test. **Met**
   (`test_deobf_gate`).
-- A synthetic C++ ELF with RTTI gets its class and method names recovered.
+- A synthetic C++ ELF with RTTI gets its class and method names recovered. **Met** (`test_recover_symbols`).
 
 ---
 

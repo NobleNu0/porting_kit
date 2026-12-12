@@ -325,3 +325,48 @@ API uint64_t wide_hi(uint64_t a, uint64_t b) { return wide_mul(a, b).hi ^ (wide_
 API uint64_t plain(uint64_t a) { return a * 5 + 1; }
 API uint64_t use_plain(uint64_t a) { return plain(a) + plain(a + 1); }
 """
+
+
+# A small class hierarchy with RTTI, built with hidden visibility and stripped, so names come only from RTTI,
+# vtables and strings.
+RTTI_CXX = r"""
+#define API extern "C" __attribute__((visibility("default"), noinline))
+#define NI __attribute__((noinline))
+
+NI void report(const char* where);
+
+namespace zoo {
+struct Animal {
+    int legs;
+    float weight;
+    NI Animal(int l, float w) : legs(l), weight(w) {}
+    NI virtual ~Animal() {}
+    NI virtual int speak(int x) const { return x + legs; }
+    NI virtual float mass() const { return weight; }
+};
+struct Dog : Animal {
+    long tricks;
+    NI explicit Dog(long t) : Animal(4, 30.0f), tricks(t) {}
+    NI ~Dog() override { report("dog gone"); }
+    NI int speak(int x) const override { return x * 2 + static_cast<int>(tricks); }
+};
+struct Cat final : Animal {
+    short lives;
+    NI Cat() : Animal(4, 4.5f), lives(9) {}
+    NI int speak(int x) const override {
+        if (x < 0) report(__PRETTY_FUNCTION__);
+        return x - lives;
+    }
+};
+}  // namespace zoo
+
+static volatile int g_reports;
+NI void report(const char* where) { g_reports = g_reports + where[0]; }
+
+API int zoo_run(int k) {
+    zoo::Animal* a = k ? static_cast<zoo::Animal*>(new zoo::Dog(k)) : static_cast<zoo::Animal*>(new zoo::Cat());
+    int r = a->speak(k) + static_cast<int>(a->mass());
+    delete a;
+    return r;
+}
+"""

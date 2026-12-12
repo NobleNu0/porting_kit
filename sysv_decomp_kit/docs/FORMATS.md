@@ -135,6 +135,25 @@ The per-function outcome (`status`, `evidence`, `quarantined`, `applied` passes)
 `deobfuscation.functions`. `build_corpus` adds `deobf_verify`, `deobf_pass`, `deobf_fail`, `deobf_unproven`,
 `deobf_quarantined` and `deobf_not_shipped` to its corpus report.
 
+## Recovered symbols (`recovered_symbols.json`)
+
+Written by `sysvmatch.recover_symbols` (the target's `recovered_symbols` path, else `<work_dir>/recovered_symbols.json`)
+and read by de-obfuscation for symbol comments and field annotations. A file written by hand or by another tool
+needs only `functions` and `struct_layouts`.
+
+| Key | Content |
+|---|---|
+| `version` | 1 |
+| `classes` | class name to `typeinfo` (VA), `kind` (`class`, `si`, `vmi`), `bases` (`name`, `offset`, `virtual`) and `vtables` (`address_point`, `offset_to_top`, `slots`: function VAs, `null` for pure virtual) |
+| `functions` | function VA to `symbol`, `role`, `source`, and for class members `class_name` and (vtable functions) `slot` |
+| `struct_layouts` | class name to fields: `offset`, `size` (widest access) and `kind` (`vptr`, `i8`..`i64`, `f32`, `f64`, `v128`) |
+| `strings` | function VA to up to eight strings it references |
+
+Roles: `vtable_slot` (a virtual function, named `Class::vfunc_<slot>` for the class that defines it), `dtor` (the
+complete and deleting destructors), `ctor` (stores its class's vtable through `this`), `thunk` (a secondary-vtable
+entry), `string_hint` (named by a `__PRETTY_FUNCTION__`-style string), `symbol` (a name the image still has).
+Sources: `rtti`, `rtti+string`, `vtable_store`, `string`, `symtab`.
+
 ## ABI signatures (`abi_signatures.json`)
 
 Written by `sysvmatch.abi_index`. `sigs` maps a function VA (`0x...`) to its non-default facts: `r`, the return

@@ -76,7 +76,7 @@ PASSES: tuple[Pass, ...] = (
     Pass("stack_frame_elision", 1, ("stack_frames_elided",), "the simulated stack frame when nothing reads it"),
     Pass("unused_locals", 1, ("unused_locals_pruned",), "unused flag, YMM and callee-saved register locals"),
     Pass("musttail", 1, ("musttail_annotated",), "SVM_MUSTTAIL on signature-matching indirect tail calls; callee name comments"),
-    Pass("symbol_comments", 1, (), "recovered symbol, role and struct-field comments"),
+    Pass("symbol_comments", 2, (), "recovered symbol, role and struct-field comments"),
 )
 PASS_NAMES: tuple[str, ...] = tuple(p.name for p in PASSES)
 ALL_PASSES: frozenset[str] = frozenset(PASS_NAMES)
@@ -894,7 +894,7 @@ def deobfuscate_function_cpp(
                 mc = callee_call_re.search(ln)
                 if mc:
                     cva = int(mc.group(1), 16)
-                    if cva in sym_map:
+                    if cva in sym_map and sym_map[cva].get("symbol"):
                         ln = f"{ln} /* {sym_map[cva]['symbol']} */"
         p11_lines.append(ln)
     lines = p11_lines
@@ -904,11 +904,11 @@ def deobfuscate_function_cpp(
     # Pass 1 & 7: Prepend recovered class/method symbol & struct layout comments + inline field annotations
     if va is not None and sym_map and va in sym_map:
         rec = sym_map[va]
-        header_comment = f"// Symbol: {rec['symbol']} | Role: {rec['role']} | Src: {rec['source']}"
+        header_comment = f"// Symbol: {rec.get('symbol', '')} | Role: {rec.get('role', '')} | Src: {rec.get('source', '')}"
         extra = [header_comment]
         fld_map: dict[int, str] = {}
         cls = rec.get("class_name", "")
-        if rec["role"] == "vtable_slot" and struct_layouts and cls in struct_layouts:
+        if rec.get("role") in ("vtable_slot", "ctor", "dtor") and struct_layouts and cls in struct_layouts:
             flds = struct_layouts[cls][:16]
             fld_str = ", ".join(f"+0x{f['offset']:x}:{f['kind']}" for f in flds[:8])
             extra.append(f"// Struct fields ({cls}* this in rdi): {fld_str}")
