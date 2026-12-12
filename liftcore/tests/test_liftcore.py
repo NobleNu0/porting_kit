@@ -1,4 +1,4 @@
-"""liftcore: tiers, the ledger helpers and the provenance report."""
+"""liftcore: tiers, the ledger helpers, the provenance report and the dispatch manifest."""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from liftcore import ledger, progress, tiers  # noqa: E402
+from liftcore import dispatch, ledger, progress, tiers  # noqa: E402
 
 
 def test_evidence_vocabulary():
@@ -87,3 +87,41 @@ def test_sha256_file(tmp_path):
     p = tmp_path / "x"
     p.write_bytes(b"abc")
     assert ledger.sha256_file(p) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+def test_dispatch_manifest_round_trip(tmp_path):
+    D = dispatch.DispatchEntry
+    m = dispatch.DispatchManifest((D(0x2000, "cam", "rewritten", "camera"), D(0x1000, "sub_1000"), D(0x3000, "", "trap")),
+                                  binary_sha256="AB" * 32, arch="x86_64")
+    path = tmp_path / "dispatch.json"
+    dispatch.write_dispatch(path, m)
+    back = dispatch.load_dispatch(path, binary_sha256="ab" * 32)
+    assert [e.addr for e in back.entries] == [0x1000, 0x2000, 0x3000]
+    assert back.by_addr()[0x2000] == D(0x2000, "cam", "rewritten", "camera")
+    assert back.arch == "x86_64" and back.deobfuscated is False
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    assert doc["functions"][0] == {"addr": "0x00001000", "symbol": "sub_1000", "body": "lifted"}
+    mtime = path.stat().st_mtime_ns
+    dispatch.write_dispatch(path, m)  # same content: file untouched
+    assert path.stat().st_mtime_ns == mtime
+    assert dispatch.dispatch_text(dispatch.DispatchManifest(())).endswith('"functions": [\n ]}\n')
+
+
+def test_dispatch_manifest_refusals(tmp_path):
+    D = dispatch.DispatchEntry
+    with pytest.raises(dispatch.DispatchError, match="body kind"):
+        D(0x1000, "f", "patched")
+    with pytest.raises(dispatch.DispatchError, match="needs a symbol"):
+        D(0x1000, "", "lifted")
+    with pytest.raises(dispatch.DispatchError, match="twice"):
+        dispatch.dispatch_text(dispatch.DispatchManifest((D(0x10, "a"), D(0x10, "b"))))
+    path = tmp_path / "dispatch.json"
+    dispatch.write_dispatch(path, dispatch.DispatchManifest((D(0x10, "a"),), binary_sha256="11" * 32))
+    with pytest.raises(dispatch.DispatchError, match="written for binary"):
+        dispatch.load_dispatch(path, binary_sha256="22" * 32)
+    path.write_text('{"version": 1, "functions": [{"symbol": "a"}]}', encoding="utf-8")
+    with pytest.raises(dispatch.DispatchError, match="malformed"):
+        dispatch.load_dispatch(path)
+    path.write_text('{"version": 2, "functions": []}', encoding="utf-8")
+    with pytest.raises(dispatch.DispatchError, match="version 1"):
+        dispatch.load_dispatch(path)

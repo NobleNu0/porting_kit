@@ -136,6 +136,25 @@ has a `<obj>.key` file next to it holding the SHA-256 of its source, its flags a
 includes; an object whose key matches is not compiled again, and generated sources are rewritten only when their
 text changes.
 
+## Dispatch manifest (`<build>/dispatch.json`)
+
+Written by the `bridges` stage: which native symbol stands in for each function of the original binary. The
+format is `liftcore.dispatch` (shared with the PE kit; `dx12_port_kit/tools/gen_link_artifacts.py --dispatch`
+reads it):
+
+```json
+{"version": 1, "binary_sha256": "<sha256 of the ELF>", "arch": "x86_64", "deobfuscated": true,
+ "functions": [
+ {"addr": "0x00001000", "symbol": "svm_va_00001000", "body": "lifted"},
+ {"addr": "0x000012e0", "symbol": "camera_update", "body": "rewritten", "group": "camera"},
+ {"addr": "0x00001400", "symbol": "", "body": "trap"}
+ ]}
+```
+
+Every dispatch table entry is listed (`lifted`, or `rewritten` for a manifest-listed rewrite body). A standalone
+build also lists each called function it has no body for as a `trap`; a hybrid build runs those in the original
+image and does not list them. Entries are sorted and unique; the file is rewritten only when its text changes.
+
 ## De-obfuscation verdicts (`deobf_verdicts.json`)
 
 Written next to the build output by `fuse --deobfuscate` (`build_host/`) and `build_corpus` (its build directory),

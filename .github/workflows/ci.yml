@@ -45,6 +45,8 @@ jobs:
         run: |
           git clone --quiet --depth 1 --branch v0.8.2 https://github.com/simd-everywhere/simde "$RUNNER_TEMP/simde"
           echo "SIMDE_INCLUDE=$RUNNER_TEMP/simde" >> "$GITHUB_ENV"
+          # The ARM64 corpus test must cross-compile here: no skipping, no x86-64 stand-in.
+          echo "SYSVMATCH_REQUIRE_AARCH64=1" >> "$GITHUB_ENV"
       - name: Install Python dependencies
         run: python -m pip install -r sysv_decomp_kit/requirements.txt pyflakes
       - name: No undefined names

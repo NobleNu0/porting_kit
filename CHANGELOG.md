@@ -22,6 +22,8 @@ lines; each such change is listed here, and formats are documented in `sysv_deco
 - The shared core of both kits (roadmap phase 4, step 1): body kinds, evidence tiers and their rank, the commit
   check, the ledger's provenance columns, the `verified_ledger.json` writer and the provenance matrix. A checkout
   needs no install; installed kits need `pip install -e liftcore`.
+- `liftcore.dispatch`: the dispatch manifest (which symbol stands in for each original function, or a trap).
+  `sysvmatch.build_corpus` writes `<build>/dispatch.json`; `gen_link_artifacts.py --dispatch` reads it.
 - `verified_ledger.json` is written atomically by both kits, one row per line above 500 rows (the SysV kit used
   to switch to a single dense line above 5,000).
 

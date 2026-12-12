@@ -27,7 +27,11 @@ Emits into <out_dir>:
   8. tls_template.inc         — Exact `.tls` size, `_tls_index` RVA, callbacks, and TLS DIR64 relocs.
   9. link_audit_report.json   — Deterministic integrity report.
 
-Zero external Python dependencies (stdlib only).
+With --dispatch <build>/dispatch.json (liftcore's dispatch manifest, written by a corpus build), the build's
+choice of body decides each function's target symbol: a listed function links to its symbol, a listed trap or
+an unlisted in-scope function to the unimplemented trap. Out-of-scope stubs and verbatim bytes are unchanged.
+
+Zero external Python dependencies (stdlib only; --dispatch reads the manifest with the repository's liftcore).
 """
 
 from __future__ import annotations
@@ -1300,6 +1304,16 @@ def write_port_image_data_bin(
     }
 
 
+def _load_dispatch(path: Path, pe_sha256: str) -> Dict[int, Any]:
+    """RVA -> DispatchEntry from a corpus build's dispatch manifest; refuses one written for another binary."""
+    try:
+        from liftcore.dispatch import load_dispatch
+    except ImportError:
+        sys.path.append(str(Path(__file__).resolve().parents[2] / "liftcore"))
+        from liftcore.dispatch import load_dispatch
+    return load_dispatch(path, binary_sha256=pe_sha256).by_addr()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Generate Win64 link artifacts from target PE + SQLite index")
     ap.add_argument("--pe", type=Path, required=True, help="Path to target Win64 PE32+ executable")
@@ -1313,6 +1327,12 @@ def main() -> int:
         choices=["full", "verified_only"],
         default="full",
         help="'full' links all in-scope funcs to <sym_prefix><HEX>; 'verified_only' routes unverified funcs to trap stubs",
+    )
+    ap.add_argument(
+        "--dispatch",
+        type=Path,
+        default=None,
+        help="Dispatch manifest (dispatch.json) of a corpus build: decides each function's target symbol",
     )
     ap.add_argument(
         "--verbatim-oos",
@@ -1610,6 +1630,8 @@ def main() -> int:
     oos_counts = {"crt": 0, "online": 0, "crypto": 0, "pal": 0}
     unverified_trap_cnt = 0
     custom_sym_cnt = 0
+    dispatch_by_rva = _load_dispatch(args.dispatch, pe.sha256) if args.dispatch is not None else None
+    dispatch_stats = {"listed": len(dispatch_by_rva or {}), "routed": 0, "traps": 0, "unlisted_trapped": 0}
     tiny_inline_patches: List[Tuple[int, bytes, str]] = []
     oos_stub_defs: List[Tuple[int, str]] = []
     rva_to_target_sym: Dict[int, str] = {}
@@ -1648,10 +1670,19 @@ def main() -> int:
                     in_scope_cnt += 1
                 continue
 
+            dentry = dispatch_by_rva.get(irva) if dispatch_by_rva is not None else None
             if irva in strong_crt_map:
                 target_sym = strong_crt_map[irva]
                 if status == "out_of_scope":
                     oos_counts["crt"] += 1
+            elif dentry is not None:
+                in_scope_cnt += status != "out_of_scope"
+                if dentry.body == "trap":
+                    target_sym = "x64port_unimplemented_trap"
+                    dispatch_stats["traps"] += 1
+                else:
+                    target_sym = dentry.symbol
+                    dispatch_stats["routed"] += 1
             elif status == "out_of_scope":
                 if zone == "msvc_static":
                     kind_lbl = "crt"
@@ -1666,7 +1697,10 @@ def main() -> int:
                 oos_counts[kind_lbl] += 1
             else:
                 in_scope_cnt += 1
-                if args.mode == "verified_only" and status not in VERIFIED_STATUSES:
+                if dispatch_by_rva is not None:
+                    target_sym = "x64port_unimplemented_trap"
+                    dispatch_stats["unlisted_trapped"] += 1
+                elif args.mode == "verified_only" and status not in VERIFIED_STATUSES:
                     target_sym = "x64port_unimplemented_trap"
                     unverified_trap_cnt += 1
                 else:
@@ -1816,6 +1850,10 @@ def main() -> int:
             "in_scope": in_scope_cnt,
             "custom_named_ledger_syms": custom_sym_cnt,
             "unverified_trapped": unverified_trap_cnt,
+            "dispatch": (
+                {**dispatch_stats, "not_indexed": len(set(dispatch_by_rva) - fn_rva_set)}
+                if dispatch_by_rva is not None else None
+            ),
             "verbatim_msvc_static": len(msvc_static_rvas),
             "verbatim_oos_other": len(oos_verbatim_rvas),
             "verbatim_all_ff25": len(all_ff25_rvas),

@@ -20,6 +20,8 @@ import pytest
 from conftest import KIT_ROOT, build_synthetic_target, needs_linux_x64_clang
 from synth import FUSE_C
 from sysvmatch import build_corpus as bc
+from liftcore import dispatch as _dispatch  # noqa: E402  (sysvmatch puts liftcore on the path)
+from liftcore.ledger import sha256_file  # noqa: E402
 
 
 def test_asm_bridges_jump_to_the_body_a_slot_or_a_trap():
@@ -137,6 +139,14 @@ def test_compile_only_build_is_staged_and_incremental(tmp_path):
     assert by_name["dispatch"]["counts"]["entries"] == len(vas)
     assert by_name["compile"]["counts"]["rebuilt"] == by_name["compile"]["counts"]["units"]
     assert any(k.endswith("decomp_dll_exports.cpp") for k in by_name["exports"]["outputs"])
+    # The dispatch manifest lists each dispatched function once, for this binary, with the table's symbol.
+    dm = _dispatch.load_dispatch(out / "dispatch.json", binary_sha256=sha256_file(t.elf_path))
+    assert dm.deobfuscated and dm.arch == "x86_64"
+    assert [e.addr for e in dm.entries if e.body == "lifted" and e.symbol] == sorted(vas)
+    # The rest are traps: called PLT stubs, which a standalone build cannot reach (no PLT map for this target).
+    traps = [e for e in dm.entries if e.body == "trap"]
+    assert len(traps) == len(dm.entries) - len(vas) == by_name["bridges"]["counts"]["dispatch_traps"]
+    assert any(k.endswith("dispatch.json") for k in by_name["bridges"]["outputs"])
     # Same inputs: the same stages, counts and output hashes, and nothing is compiled again.
     assert m1 == m2
     assert {st["name"]: st for st in second["stages"]}["compile"]["counts"]["rebuilt"] == 0
@@ -152,13 +162,19 @@ def _aarch64_cross_compiles() -> bool:
     return res.returncode == 0
 
 
+_REQUIRE_AARCH64 = os.environ.get("SYSVMATCH_REQUIRE_AARCH64") == "1"  # CI: the real cross build, or fail
+
+
 @needs_linux_x64_clang
-@pytest.mark.skipif(not os.environ.get("SIMDE_INCLUDE"), reason="needs $SIMDE_INCLUDE (the SIMDe headers)")
+@pytest.mark.skipif(not os.environ.get("SIMDE_INCLUDE") and not _REQUIRE_AARCH64,
+                    reason="needs $SIMDE_INCLUDE (the SIMDe headers)")
 def test_complete_corpus_builds_for_arm64(tmp_path):
     """--complete --arch arm64: portable bridges that trap on a missing function, native code pointers without
     de-obfuscation, and objects for an aarch64 target. Without an aarch64 cross toolchain, an x86-64 triple with
     the runtime's portable paths forced stands in for it."""
     cross = _aarch64_cross_compiles()
+    assert cross or not _REQUIRE_AARCH64, "SYSVMATCH_REQUIRE_AARCH64=1, but clang cannot compile for aarch64-linux-gnu"
+    assert os.environ.get("SIMDE_INCLUDE"), "SYSVMATCH_REQUIRE_AARCH64=1 needs $SIMDE_INCLUDE"
     t, env, vas = _lifted(tmp_path, "" if cross else "-DSVM_FORCE_PORTABLE_SIMD -DSVM_FORCE_PORTABLE_RUNTIME")
     env["SYSVMATCH_ARM64_TARGET"] = "aarch64-linux-gnu" if cross else "x86_64-linux-gnu"
     # A called function left out of the corpus: its bridge traps and names it instead of jumping to the image.
@@ -180,6 +196,9 @@ def test_complete_corpus_builds_for_arm64(tmp_path):
     bridges = (out / "decomp_bridge_portable.cpp").read_text()
     assert "SVM_MUSTTAIL return svm_va_" in bridges
     assert f"svm_lift_fault(4u, 0x{missing:08x}ULL, 0);" in bridges
+    dm = _dispatch.load_dispatch(out / "dispatch.json").by_addr()
+    assert dm[missing].body == "trap" and not dm[missing].symbol and dm[missing].addr not in set(vas) - {missing}
+    assert stages["bridges"]["counts"]["dispatch_traps"] >= 1
     exports = (out / "decomp_dll_exports.cpp").read_text()
     assert "__declspec" not in exports and "svm_missing_guest_fn" in exports
     # Without de-obfuscation the text passes still run: function addresses become native pointers.

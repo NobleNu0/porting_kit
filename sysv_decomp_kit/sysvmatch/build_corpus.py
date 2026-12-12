@@ -35,6 +35,8 @@ from typing import Any
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RSP
 
+from liftcore import dispatch as _dispatch
+from liftcore.ledger import sha256_file
 from sysvmatch import overrides as _overrides
 from sysvmatch import target as _T
 from sysvmatch import abi_check as _abi_check
@@ -1837,6 +1839,21 @@ def stage_bridges(ctx: BuildContext, sc: ShardScan, d: Dispatch, de: DeobfResult
     return Bridges(path, cnt, missing, n_plt)
 
 
+def dispatch_manifest(ctx: BuildContext, col: Collected, d: Dispatch, de: DeobfResult, br: Bridges,
+                      binary_sha256: str) -> _dispatch.DispatchManifest:
+    """What stands in for each original function: the dispatch table's lifted or override bodies, and in a
+    standalone build a trap for each called function the build has no body for. A hybrid build runs those in
+    the original image, so they are not listed."""
+    rewrites = {b.va: b.group for b in col.override_adm.admitted if b.kind == "rewrite"}
+    entries = {va: _dispatch.DispatchEntry(va, sym, "rewritten" if va in rewrites else "lifted", rewrites.get(va, ""))
+               for va, _sz, _fl, sym in d.table_entries}
+    if ctx.args.complete:
+        for va in br.missing_guest_vas:
+            entries.setdefault(va, _dispatch.DispatchEntry(va, "", "trap"))
+    return _dispatch.DispatchManifest(tuple(entries.values()), binary_sha256=binary_sha256, arch=ctx.args.arch,
+                                      deobfuscated=de.corpus_agg is not None)
+
+
 def stage_report(ctx: BuildContext, col: Collected, d: Dispatch, sup: Supersede, de: DeobfResult, br: Bridges,
                  ts: TextStats, overrides_report: dict) -> None:
     """The corpus report (CORPUS_DEOBF_REPORT) of a de-obfuscating build; --strict-deobf stops here."""
@@ -2313,6 +2330,10 @@ def main(argv: list[str] | None = None) -> None:
         br = stage_bridges(ctx, sc, d, de)
         rec["counts"] = dict(br.counts)
         log.wrote(rec, br.path)
+        dm = dispatch_manifest(ctx, col, d, de, br, sha256_file(_T.elf_path()))
+        _dispatch.write_dispatch(ctx.out_dir / "dispatch.json", dm)
+        rec["counts"]["dispatch_traps"] = sum(e.body == "trap" for e in dm.entries)
+        log.wrote(rec, ctx.out_dir / "dispatch.json")
     print(
         f"[win-dll] ABI-filtered={d.counts['abi_mismatch_filtered']}, small_direct_only={d.counts['small_direct']}, "
         f"atomic_lock={d.counts['atomic_lock_kept']}, switch_only_kept={d.counts['switch_only_kept']}, "

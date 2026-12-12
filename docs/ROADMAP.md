@@ -611,7 +611,12 @@ loops without locked instructions. A decision on an ordered-access mode follows 
    modules' `__all__` lists are gone, and CI runs pyflakes on `x64match`. **Translator generations: not
    started.** It needs coverage of a larger private corpus, which CI does not have.
 3. **Fusion for PE (M).** `decomp_kit` output goes through the staged `build_corpus` (3.6), and
-   `dx12_port_kit/tools/gen_link_artifacts.py` consumes the same dispatch manifest.
+   `dx12_port_kit/tools/gen_link_artifacts.py` consumes the same dispatch manifest. **Dispatch manifest: done.**
+   `liftcore.dispatch` defines it (address, symbol, body kind or trap, rewrite group; the binary's SHA-256);
+   `sysvmatch.build_corpus` writes `<build>/dispatch.json`, and `gen_link_artifacts.py --dispatch` routes each
+   listed function to its body and every unlisted in-scope one to the trap, refusing a manifest for another
+   binary. **`decomp_kit` through the staged build: not started.** `x64match` has no corpus build of its own yet
+   (its lifter verifies and commits single functions); its build would write the same manifest.
 4. **De-obfuscation for PE (M).** Needs the IR.
 5. **Shared x86 semantics (L).** The riskiest step. Port the smaller SysV lifter first, run old and new
    side by side on both synthetic corpora and on a private corpus, and switch only when the output is

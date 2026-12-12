@@ -2,6 +2,7 @@
 """Self-contained synthetic PE + SQLite test for tools/gen_link_artifacts.py."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import struct
@@ -145,6 +146,49 @@ class GenLinkArtifactsTest(unittest.TestCase):
             self.assertEqual(rep["relocations"]["image_dir64"], 1)
             self.assertEqual(rep["relocations"]["tls_dir64"], 1)
             self.assertEqual(rep["tls"]["size"], 64)
+
+    def test_dispatch_manifest_decides_target_symbols(self) -> None:
+        """A corpus build's dispatch.json routes each listed function to its body (or the trap); an unlisted
+        in-scope function traps; a manifest for another binary is refused."""
+        with tempfile.TemporaryDirectory(prefix="x64port_gen_") as td:
+            work = Path(td)
+            pe_p, db_p = work / "synth.exe", work / "index.sqlite"
+            _build_synthetic_pe(pe_p)
+            _build_synthetic_db(db_p)
+            pe_sha = hashlib.sha256(pe_p.read_bytes()).hexdigest()
+
+            def run(functions: list, sha: str, out: str) -> subprocess.CompletedProcess:
+                man = work / f"{out}.json"
+                man.write_text(json.dumps({"version": 1, "binary_sha256": sha, "arch": "x86_64",
+                                           "deobfuscated": False, "functions": functions}), encoding="utf-8")
+                return subprocess.run(
+                    [sys.executable, str(GEN_SCRIPT), "--pe", str(pe_p), "--db", str(db_p),
+                     "--config", str(KIT_ROOT / "port_target.example.json"), "--out", str(work / out),
+                     "--dispatch", str(man)],
+                    capture_output=True, text=True, check=False)
+
+            r = run([{"addr": "0x00001000", "symbol": "rewritten_body", "body": "rewritten"}], pe_sha, "routed")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            rsp = (work / "routed" / "port_func_aliases.rsp").read_text(encoding="utf-8")
+            self.assertRegex(rsp, r"/alternatename:\w*00001000=rewritten_body\n")
+            rep = json.loads((work / "routed" / "link_audit_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["functions"]["dispatch"],
+                             {"listed": 1, "routed": 1, "traps": 0, "unlisted_trapped": 0, "not_indexed": 0})
+            self.assertEqual(rep["functions"]["out_of_scope_online"], 1)  # unlisted out-of-scope: still a stub
+
+            r = run([{"addr": "0x00001000", "symbol": "", "body": "trap"}], "", "trapped")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            rsp = (work / "trapped" / "port_func_aliases.rsp").read_text(encoding="utf-8")
+            self.assertRegex(rsp, r"/alternatename:\w*00001000=x64port_unimplemented_trap\n")
+
+            r = run([], pe_sha, "unlisted")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            rep = json.loads((work / "unlisted" / "link_audit_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["functions"]["dispatch"]["unlisted_trapped"], 1)
+
+            r = run([], "00" * 32, "other")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("written for binary", r.stderr)
 
 
 if __name__ == "__main__":
