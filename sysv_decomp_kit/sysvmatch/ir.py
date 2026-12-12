@@ -1,0 +1,722 @@
+"""A statement-level IR for lifted functions (roadmap 2.4).
+
+`parse_function` turns one lifted function (the lifter's output, or a de-obfuscated version of it) into a tree of
+statements; `print_function` turns it back into C++. Each parsed node keeps its exact source text and the
+signature of its fields at parse time: a node nobody changed prints its source verbatim (re-indented if a pass
+moved it), so print(parse(text)) == text, and a changed node prints in canonical form. A statement the parser does
+not understand, or one whose canonical form would not reproduce it, becomes a `raw` node, which every analysis
+treats as reading and writing everything.
+
+Kinds: `label` (name), `goto` (target), `branch` (cond, target: `if (c) goto L;`), `return` (expr, prefix),
+`assign` (dst, op, expr), `store` (ty, addr, value: `svm::wr<T>(a, v);`), `expr` (expr), `decl` (text),
+`comment`, `blank`, `raw` (text), and the compound kinds `line` (several statements on one line), `block`
+(`{ ... }`), `if` (cond, body, orelse), `dowhile` (cond, body), `switch` (expr, body of `case` nodes) and `case`
+(value, body).
+
+Analyses: `Function.locals`, `defs`/`uses` (over the function's locals plus `mem` for memory), `label_refs`,
+`flat` (top-level statements in execution order, blocks and lines expanded), `successors` and `liveness`.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Iterator
+
+INDENT = "    "
+FUNC_HDR_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+svm_va_([0-9a-fA-F]{8})\s*\(')
+LABEL_RE = re.compile(r"^(L_[0-9A-Fa-f]+):;$")
+GOTO_RE = re.compile(r"^goto\s+(L_[0-9A-Fa-f]+);$")
+GOTO_ANY_RE = re.compile(r"\bgoto\s+(L_[0-9A-Fa-f]+)\s*;")
+RETURN_RE = re.compile(r"^((?:SVM_MUSTTAIL\s+)?)return(?:\s+(.*))?;$", re.S)
+STORE_RE = re.compile(r"^svm::wr<([^<>]+(?:<[^<>]*>)?)>\((.*)\);$", re.S)
+ASSIGN_RE = re.compile(r"^([A-Za-z_]\w*(?:\[[^\]]*\])?(?:\.[A-Za-z_]\w*)*)\s*(=|\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=)(?!=)\s*(.*);$", re.S)
+DECL_RE = re.compile(
+    r"^(?:alignas\(\d+\)\s+|static\s+|constexpr\s+|const\s+|volatile\s+)*"
+    r"(?:u?int(?:8|16|32|64)_t|bool|float|double|char|unsigned(?:\s+(?:int|char|long))?|int|long|size_t|uintptr_t|"
+    r"intptr_t|__int128|unsigned\s+__int128|__m128i?|__m128d|__m256i?|auto|svm::[A-Za-z_][\w:]*)\b[\s*&]*"
+    r"(?:const\s+)?[A-Za-z_]\w*\s*(?:[=\[{;,(]|$)", re.S)
+CALL_RE = re.compile(
+    r"\b__svm_va_[0-9a-fA-F]{8}\b|\bsvm_va_[0-9a-fA-F]{8}\b|reinterpret_cast<[^>]*\(\s*(?:SVM_SYSV_ABI\s*)?\*\s*\)|"
+    r"\bsvm::atomic_|\bsvm::call|\bSVM_LIFT_FAULT\b|\b__builtin_trap\b|\b__asm__\b|\basm\b|\bsvm::wr\b|"
+    r"\bsvm::(?:rep_|cpuid|rdtsc|syscall|fs_base|xgetbv)|\bSVM_EH_|\bthrow\b|\b__builtin_(?:memcpy|memset|alloca)")
+MEM_READ_RE = re.compile(r"\bsvm::rd\b|\bsvm::rd_|\bstk\b|\bstk\[")
+IDENT_RE = re.compile(r"(?<![\w.])(?<!::)(?<!->)[A-Za-z_]\w*")
+INC_RE = re.compile(r"(\+\+|--)\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*(\+\+|--)")
+TERMINAL_EXPR_RE = re.compile(r"^(?:SVM_LIFT_FAULT\(|__builtin_trap\(|__builtin_unreachable\()")
+FLAGS = ("fl_cf", "fl_zf", "fl_sf", "fl_of", "fl_pf")
+MEM = "mem"
+
+
+# ---- lexical helpers -------------------------------------------------------------------------------------------
+def _scan(text: str) -> Iterator[tuple[int, str, int]]:
+    """(index, char, depth before the char) for characters outside string/char literals and comments."""
+    depth, i, n = 0, 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if text.startswith("//", i):
+            return
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if c in "([{":
+            yield i, c, depth
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            yield i, c, depth
+        else:
+            yield i, c, depth
+        i += 1
+
+
+def balance(text: str) -> int:
+    d = 0
+    for _i, c, _d in _scan(text):
+        d += 1 if c in "([{" else -1 if c in ")]}" else 0
+    return d
+
+
+def split_comment(text: str) -> tuple[str, str]:
+    """(code, trailing comment with the whitespace before it) for one line."""
+    last = len(text.rstrip())
+    end = 0
+    for i, _c, _d in _scan(text):
+        end = i + 1
+    rest = text[end:]
+    m = re.search(r"\s*(//.*|/\*.*\*/\s*)$", rest) if rest.strip() else None
+    if m:
+        cut = end + m.start()
+        while cut > 0 and text[cut - 1] in " \t":
+            cut -= 1
+        return text[:cut], text[cut:]
+    return text[:last], text[last:]
+
+
+def split_top(text: str, sep: str = ";") -> list[str]:
+    """Top-level statements (sep=';', each keeping its ';' or closing '}') or list items (sep=',')."""
+    out, start = [], 0
+    stripped_start = lambda k: text[k:].lstrip()  # noqa: E731
+    for i, c, d in _scan(text):
+        if d != 0:
+            continue
+        if c == sep:
+            out.append(text[start : i + (1 if sep == ";" else 0)])
+            start = i + 1
+        elif sep == ";" and c == "}" and stripped_start(start).startswith("{"):
+            out.append(text[start : i + 1])
+            start = i + 1
+    tail = text[start:]
+    if tail.strip():
+        out.append(tail)
+    return [s.strip() if sep == ";" else s for s in out if s.strip()]
+
+
+def idents(text: str) -> set[str]:
+    return set(IDENT_RE.findall(re.sub(r"\b\d\w*", " ", text)))
+
+
+# ---- nodes -----------------------------------------------------------------------------------------------------
+COMPOUND = ("line", "block", "if", "dowhile", "switch", "case")
+
+
+@dataclass(eq=False)
+class Node:
+    kind: str
+    a: dict[str, Any] = field(default_factory=dict)
+    body: list["Node"] | None = None
+    orelse: list["Node"] | None = None
+    trail: str = ""  # exact text after the statement on its line (a comment, with the spaces before it)
+    indent: str = ""  # absolute indentation of the node's first line (inline nodes: unused)
+    va: int | None = None  # the instruction that produced it, when the lifter says so
+    src: str | None = None  # exact source, first line without its indentation
+    src_indent: str = ""
+    sig0: tuple | None = None
+
+    def sig(self) -> tuple:
+        return (self.kind, tuple(sorted((k, v) for k, v in self.a.items() if not k.startswith("_"))), self.trail,
+                None if self.body is None else tuple(c.sig() for c in self.body),
+                None if self.orelse is None else tuple(c.sig() for c in self.orelse))
+
+    def walk(self) -> Iterator["Node"]:
+        yield self
+        for c in self.body or ():
+            yield from c.walk()
+        for c in self.orelse or ():
+            yield from c.walk()
+
+    def text_fields(self) -> list[str]:
+        """The expression text this node carries (not comments)."""
+        k, a = self.kind, self.a
+        if k == "assign":
+            return [a["dst"], a["expr"]]
+        if k == "store":
+            return [a["addr"], a["value"]]
+        if k in ("expr", "return"):
+            return [a.get("expr", "")]
+        if k in ("branch", "if", "dowhile"):
+            return [a["cond"]]
+        if k == "switch":
+            return [a["expr"]]
+        if k in ("decl", "raw"):
+            return [a["text"]]
+        return []
+
+    def is_simple(self) -> bool:
+        return self.kind not in COMPOUND
+
+    def copy(self) -> "Node":
+        n = Node(self.kind, dict(self.a), None if self.body is None else [c.copy() for c in self.body],
+                 None if self.orelse is None else [c.copy() for c in self.orelse], self.trail, self.indent, self.va,
+                 self.src, self.src_indent, self.sig0)
+        return n
+
+
+def node(kind: str, indent: str = "", **a: Any) -> Node:
+    """A new node (no source: it prints in canonical form)."""
+    body = a.pop("body", None)
+    orelse = a.pop("orelse", None)
+    return Node(kind, a, body, orelse, indent=indent)
+
+
+def shift(nodes: Iterable[Node], extra: str) -> None:
+    """Indents nodes (and everything inside them) by `extra`."""
+    for n in nodes:
+        for m in n.walk():
+            m.indent += extra
+
+
+def unshift(nodes: Iterable[Node], width: int) -> None:
+    for n in nodes:
+        for m in n.walk():
+            if m.indent.startswith(" " * width):
+                m.indent = m.indent[width:]
+
+
+# ---- printing ---------------------------------------------------------------------------------------------------
+def _reindent(src: str, old: str, new: str) -> str:
+    if old == new:
+        return src
+    lines = src.split("\n")
+    for i in range(1, len(lines)):
+        if lines[i].startswith(old):
+            lines[i] = new + lines[i][len(old):]
+        elif lines[i].strip() == "":
+            pass
+        else:
+            lines[i] = (new + lines[i].lstrip()) if len(new) > len(old) else lines[i]
+    return "\n".join(lines)
+
+
+def inline(n: Node) -> str:
+    """One statement as single-line text (no indentation)."""
+    if n.src is not None and n.sig() == n.sig0 and "\n" not in n.src:
+        return n.src
+    k, a = n.kind, n.a
+    if k == "label":
+        s = f"{a['name']}:;"
+    elif k == "goto":
+        s = f"goto {a['target']};"
+    elif k == "branch":
+        s = f"if ({a['cond']}) goto {a['target']};"
+    elif k == "return":
+        s = f"{a.get('prefix', '')}return {a['expr']};" if a.get("expr") else f"{a.get('prefix', '')}return;"
+    elif k == "assign":
+        s = f"{a['dst']} {a['op']} {a['expr']};"
+    elif k == "store":
+        s = f"svm::wr<{a['ty']}>({a['addr']}, {a['value']});"
+    elif k == "expr":
+        s = f"{a['expr']};"
+    elif k == "decl":
+        s = f"{a['text']};"
+    elif k in ("raw", "comment"):
+        s = a["text"].replace("\n", " ")
+    elif k == "blank":
+        s = ""
+    elif k == "line":
+        s = " ".join(inline(c) for c in n.body or [])
+    elif k == "block":
+        s = "{ " + " ".join(inline(c) for c in n.body or []) + " }"
+    elif k == "case":
+        s = f"{a['value']}: " + " ".join(inline(c) for c in n.body or [])
+    else:
+        s = "\n".join(emit(n))
+    return s + n.trail
+
+
+def emit(n: Node) -> list[str]:
+    """The node's lines, indented."""
+    if n.src is not None and n.sig() == n.sig0:
+        return (n.indent + _reindent(n.src, n.src_indent, n.indent)).split("\n")
+    k, a, ind = n.kind, n.a, n.indent
+    if k == "blank":
+        return [""]
+    if k == "label":
+        return [ind + inline(n)]
+    if k == "raw" and "\n" in a["text"]:
+        return (ind + a["text"] + n.trail).split("\n")
+    if k == "block" and not a.get("oneline"):
+        kids = n.body or []
+        if not kids:
+            return [ind + "{ }" + n.trail]
+        first = [c for c in kids if c.a.get("_line0")] or kids[:1]
+        last = [c for c in kids if c.a.get("_lastline") and not any(c is x for x in first)]
+        out = [ind + "{ " + " ".join(inline(c) for c in first)]
+        for c in kids:
+            if any(c is x for x in first) or any(c is x for x in last):
+                continue
+            out.extend(emit(c) if c.kind in ("if", "dowhile", "switch") else [ind + "  " + inline(c)])
+        if last:
+            return out + [ind + "  " + " ".join(inline(c) for c in last) + " }" + n.trail]
+        return out + [ind + "}" + n.trail]
+    if k == "if":
+        out = [f"{ind}if ({a['cond']}) {{"]
+        for c in n.body or []:
+            out.extend(emit(c))
+        if n.orelse is not None:
+            out.append(f"{ind}}} else {{")
+            for c in n.orelse:
+                out.extend(emit(c))
+        return out + [ind + "}" + n.trail]
+    if k == "dowhile":
+        out = [f"{ind}do {{"]
+        for c in n.body or []:
+            out.extend(emit(c))
+        return out + [f"{ind}}} while ({a['cond']});" + n.trail]
+    if k == "switch":
+        out = [f"{ind}switch ({a['expr']}) {{"]
+        for c in n.body or []:
+            out.extend(emit(c))
+        return out + [ind + "}" + n.trail]
+    return [ind + inline(n)]
+
+
+# ---- parsing ----------------------------------------------------------------------------------------------------
+def _simple(text: str) -> Node:
+    """One statement (no leading indentation, with its ';' or closing '}')."""
+    t = text.strip()
+    if t.startswith("{") and t.endswith("}") and balance(t) == 0:
+        inner = t[1:-1].strip()
+        kids = [_simple(s) for s in split_top(inner)]
+        n = Node("block", {"oneline": True}, kids)
+        return _seal_inline(n, t)
+    if m := LABEL_RE.match(t):
+        return _seal_inline(Node("label", {"name": m.group(1)}), t)
+    if m := GOTO_RE.match(t):
+        return _seal_inline(Node("goto", {"target": m.group(1)}), t)
+    if t.startswith("if (") and t.endswith(";"):
+        m = re.match(r"^if \((.*)\) goto (L_[0-9A-Fa-f]+);$", t, re.S)
+        if m and balance(m.group(1)) == 0 and _parens_close_at_end(m.group(1)):
+            return _seal_inline(Node("branch", {"cond": m.group(1), "target": m.group(2)}), t)
+        return _seal_inline(Node("raw", {"text": t}), t)
+    if m := RETURN_RE.match(t):
+        return _seal_inline(Node("return", {"expr": (m.group(2) or "").strip(), "prefix": m.group(1)}), t)
+    if t.startswith(("for ", "for(", "while ", "while(", "switch ", "do ", "case ", "default:", "else", "SVM_EH_TRY")):
+        return _seal_inline(Node("raw", {"text": t}), t)
+    if m := STORE_RE.match(t):
+        args = split_top(m.group(2), ",")
+        if len(args) == 2:
+            return _seal_inline(Node("store", {"ty": m.group(1), "addr": args[0].strip(), "value": args[1].strip()}), t)
+    if DECL_RE.match(t) and t.endswith(";"):
+        return _seal_inline(Node("decl", {"text": t[:-1]}), t)
+    if m := ASSIGN_RE.match(t):
+        return _seal_inline(Node("assign", {"dst": m.group(1), "op": m.group(2), "expr": m.group(3).strip()}), t)
+    if t.endswith(";") and balance(t) == 0:
+        return _seal_inline(Node("expr", {"expr": t[:-1].rstrip()}), t)
+    return _seal_inline(Node("raw", {"text": t}), t)
+
+
+def _parens_close_at_end(cond: str) -> bool:
+    """`if (A) || (B) goto` would match `if \\((.*)\\)` with cond `A) || (B`: reject conds that close early."""
+    d = 0
+    for _i, c, _d in _scan(cond):
+        d += 1 if c in "([{" else -1 if c in ")]}" else 0
+        if d < 0:
+            return False
+    return d == 0
+
+
+def _seal_inline(n: Node, src: str) -> Node:
+    n.src, n.sig0 = src, n.sig()
+    if inline(_unsealed(n)) != src:
+        if n.kind == "raw":
+            return n
+        raw = Node("raw", {"text": src})
+        raw.src, raw.sig0 = src, raw.sig()
+        return raw
+    return n
+
+
+def _unsealed(n: Node) -> Node:
+    m = n.copy()
+    m.src = None
+    return m
+
+
+def _seal(n: Node, lines: list[str], i0: int, i1: int, indent: str) -> Node:
+    """Records the exact source of a whole-line node (lines i0..i1); falls back to raw if canonical differs."""
+    src_lines = lines[i0 : i1 + 1]
+    src = "\n".join([src_lines[0][len(indent):]] + src_lines[1:])
+    n.indent, n.src, n.src_indent = indent, src, indent
+    n.sig0 = n.sig()
+    if "\n".join(emit(_unsealed(n))) != "\n".join(src_lines):
+        if n.kind in COMPOUND and n.kind not in ("line",):
+            return n  # compound nodes keep their parsed children; verbatim printing still holds until changed
+        raw = Node("raw", {"text": src}, indent=indent)
+        raw.src, raw.src_indent, raw.sig0 = src, indent, raw.sig()
+        return raw
+    return n
+
+
+def _leading(s: str) -> str:
+    return s[: len(s) - len(s.lstrip())]
+
+
+def _parse_seq(lines: list[str], i: int, end: int, vas: dict[int, int] | None) -> tuple[list[Node], int]:
+    out: list[Node] = []
+    while i < end:
+        ln = lines[i]
+        s = ln.strip()
+        ind = _leading(ln)
+        va = vas.get(i) if vas else None
+        if s.startswith("}") or (s.endswith("}") and balance(s) < 0):
+            return out, i  # the enclosing construct's closing line (possibly `stmts; }`)
+        if not s:
+            n = Node("blank")
+            n.src, n.sig0, n.indent, n.src_indent = ln[len(ind):], ("blank",), ind, ind
+            n.sig0 = n.sig()
+            out.append(n)
+            i += 1
+            continue
+        if s.startswith("//") or (s.startswith("/*") and s.endswith("*/")):
+            out.append(_seal(Node("comment", {"text": s}), lines, i, i, ind))
+            i += 1
+            continue
+        m_if = re.match(r"^if \((.*)\) \{$", s)
+        if m_if and _parens_close_at_end(m_if.group(1)):
+            body, j = _parse_seq(lines, i + 1, end, vas)
+            orelse = None
+            if j < end and lines[j].strip() == "} else {":
+                orelse, j = _parse_seq(lines, j + 1, end, vas)
+            if j < end and lines[j].strip() == "}":
+                out.append(_seal(Node("if", {"cond": m_if.group(1)}, body, orelse, va=va), lines, i, j, ind))
+                i = j + 1
+                continue
+        if s == "do {":
+            body, j = _parse_seq(lines, i + 1, end, vas)
+            m_w = re.match(r"^\} while \((.*)\);(.*)$", lines[j].strip()) if j < end else None
+            if m_w and not m_w.group(2):
+                out.append(_seal(Node("dowhile", {"cond": m_w.group(1)}, body, va=va), lines, i, j, ind))
+                i = j + 1
+                continue
+        m_sw = re.match(r"^switch \((.*)\) \{$", s)
+        if m_sw:
+            cases, j = [], i + 1
+            while j < end and not lines[j].strip().startswith("}"):
+                cs = lines[j].strip()
+                m_c = re.match(r"^(case [^:]+|default):\s*(.*)$", cs)
+                if not m_c:
+                    break
+                kids = [_simple(x) for x in split_top(m_c.group(2))]
+                c = Node("case", {"value": m_c.group(1)}, kids, va=vas.get(j) if vas else None)
+                cases.append(_seal(c, lines, j, j, _leading(lines[j])))
+                j += 1
+            if j < end and lines[j].strip() == "}":
+                out.append(_seal(Node("switch", {"expr": m_sw.group(1)}, cases, va=va), lines, i, j, ind))
+                i = j + 1
+                continue
+        if s.startswith("{") and balance(s) > 0 and balance(s) == 1:
+            first = [_simple(x) for x in split_top(s[1:])]
+            for c in first:
+                c.a["_line0"] = True
+            rest, j = _parse_seq(lines, i + 1, end, vas)
+            closing = lines[j].strip() if j < end else ""
+            last: list[Node] = []
+            if closing != "}" and closing.endswith("}") and balance(closing) == -1:
+                last = [_simple(x) for x in split_top(closing[:-1].rstrip())]
+                for c in last:
+                    c.a["_lastline"] = True
+                closing = "}"
+            if closing == "}":
+                out.append(_seal(Node("block", {"oneline": False}, first + rest + last, va=va), lines, i, j, ind))
+                i = j + 1
+                continue
+        if balance(s) != 0:  # a statement spanning lines (or something unexpected): raw until it balances
+            j, d = i, balance(s)
+            while d > 0 and j + 1 < end:
+                j += 1
+                d += balance(lines[j])
+            if d != 0 or j == i:
+                j = i
+            src = "\n".join([ln[len(ind):]] + lines[i + 1 : j + 1])
+            raw = Node("raw", {"text": src}, indent=ind, va=va)
+            raw.src, raw.src_indent, raw.sig0 = src, ind, raw.sig()
+            out.append(raw)
+            i = j + 1
+            continue
+        code, trail = split_comment(s)
+        stmts = split_top(code)
+        if len(stmts) == 1:
+            n = _simple(stmts[0])
+            n.trail = trail
+        else:
+            n = Node("line", {}, [_simple(x) for x in stmts], trail=trail)
+        n.va = va
+        out.append(_seal(n, lines, i, i, ind))
+        i += 1
+    return out, i
+
+
+@dataclass(eq=False)
+class Function:
+    preamble: list[str]
+    header: list[str]
+    body: list[Node]
+    postamble: list[str]
+    va: int | None = None
+    ret_type: str = "uint64_t"
+    _locals: frozenset[str] | None = None
+
+    @property
+    def params(self) -> list[str]:
+        sig = " ".join(self.header)
+        p0, p1 = sig.find("("), sig.rfind(")")
+        out = []
+        for part in split_top(sig[p0 + 1 : p1], ","):
+            ids = IDENT_RE.findall(part)
+            if ids and part.strip() != "void":
+                out.append(ids[-1])
+        return out
+
+    @property
+    def locals(self) -> frozenset[str]:
+        if self._locals is None:
+            names = set(self.params)
+            for n in self.walk():
+                if n.kind == "decl":
+                    names |= decl_names(n.a["text"])
+            self._locals = frozenset(names)
+        return self._locals
+
+    def invalidate(self) -> None:
+        self._locals = None
+
+    def walk(self) -> Iterator[Node]:
+        for n in self.body:
+            yield from n.walk()
+
+    def copy(self) -> "Function":
+        return Function(list(self.preamble), list(self.header), [n.copy() for n in self.body], list(self.postamble),
+                        self.va, self.ret_type)
+
+
+def decl_names(text: str) -> set[str]:
+    names = set()
+    parts = split_top(text, ",")
+    for k, part in enumerate(parts):
+        head = re.split(r"[=\[{(]", part, maxsplit=1)[0]
+        ids = IDENT_RE.findall(head)
+        if ids:
+            names.add(ids[-1] if k == 0 else ids[0])
+    return names
+
+
+def parse_function(text: str, line_vas: dict[int, int] | None = None) -> Function:
+    """Parses one function unit (anything before the svm_va_X definition is kept as preamble). `line_vas` maps
+    line numbers to the instruction that produced the line (provenance from the lifter)."""
+    lines = text.split("\n")
+    h0 = next((i for i, ln in enumerate(lines) if FUNC_HDR_RE.match(ln) and _is_definition(lines, i)), None)
+    if h0 is None:
+        return Function(lines, [], [], [])
+    if "{" in lines[h0] and balance(lines[h0]) == 0:  # a whole definition on one line: nothing to analyse
+        return Function(lines[:h0], [lines[h0]], [], lines[h0 + 1 :], int(FUNC_HDR_RE.match(lines[h0]).group(2), 16))
+    h1 = h0
+    while h1 < len(lines) and not lines[h1].rstrip().endswith("{"):
+        h1 += 1
+    e = next((k for k in range(len(lines) - 1, h1, -1) if lines[k].startswith("}")), len(lines))
+    m = FUNC_HDR_RE.match(lines[h0])
+    body, j = _parse_seq(lines, h1 + 1, e, line_vas)
+    if j != e:  # an unmatched closing brace inside the body: keep the rest raw
+        src = "\n".join(lines[j:e])
+        raw = Node("raw", {"text": src})
+        raw.src, raw.sig0 = src, raw.sig()
+        body.append(raw)
+    return Function(lines[:h0], lines[h0 : h1 + 1], body, lines[e:], int(m.group(2), 16), m.group(1))
+
+
+def _is_definition(lines: list[str], start: int) -> bool:
+    for k in range(start, min(len(lines), start + 14)):
+        s = lines[k].strip()
+        if "{" in s:
+            return True
+        if s.endswith(";"):
+            return False
+    return False
+
+
+def print_function(f: Function) -> str:
+    out = list(f.preamble) + list(f.header)
+    for n in f.body:
+        out.extend(emit(n))
+    return "\n".join(out + list(f.postamble))
+
+
+# ---- analyses ---------------------------------------------------------------------------------------------------
+def _base(dst: str) -> str:
+    return re.match(r"[A-Za-z_]\w*", dst).group(0)
+
+
+def is_impure(text: str) -> bool:
+    return bool(CALL_RE.search(text) or INC_RE.search(text))
+
+
+def reads_memory(text: str) -> bool:
+    return bool(MEM_READ_RE.search(text) or CALL_RE.search(text))
+
+
+def defs_uses(n: Node, local: frozenset[str]) -> tuple[set[str], set[str]]:
+    """Variables a simple node writes and reads (compound nodes: the union of their parts, writes as may-writes)."""
+    k, a = n.kind, n.a
+    if k in COMPOUND:
+        d, u = set(), set()
+        for c in (n.body or []) + (n.orelse or []):
+            cd, cu = defs_uses(c, local)
+            d |= cd
+            u |= cu
+        for t in n.text_fields():
+            u |= idents(t) & local
+            if reads_memory(t):
+                u.add(MEM)
+        return d, u
+    if k == "raw":
+        v = idents(a["text"]) & local
+        return v | {MEM}, v | {MEM}
+    d, u = set(), set()
+    for t in n.text_fields():
+        u |= idents(t) & local
+        if reads_memory(t):
+            u.add(MEM)
+        if is_impure(t):
+            d.add(MEM)
+            u.add(MEM)
+            for m in INC_RE.finditer(t):
+                v = m.group(2) or m.group(3)
+                if v in local:
+                    d.add(v)
+    if k == "expr" and not re.match(r"^\(void\)\s*\w+$|^static_cast<void>\(\w+\)$", a["expr"]):
+        d.add(MEM)  # an expression statement is there for its effect
+        u.add(MEM)
+    if k == "assign":
+        base = _base(a["dst"])
+        u -= {base} if a["dst"] == base and a["op"] == "=" and base not in (idents(a["expr"]) & local) else set()
+        if base in local:
+            d.add(base)
+            if a["dst"] != base or a["op"] != "=":
+                u.add(base)
+    elif k == "store":
+        d.add(MEM)
+    elif k == "decl":
+        names = decl_names(a["text"])
+        d |= names & local
+        u -= names
+    return d, u
+
+
+def label_refs(nodes: Iterable[Node]) -> dict[str, int]:
+    refs: dict[str, int] = {}
+    for top in nodes:
+        for n in top.walk():
+            for t in ([n.a["target"]] if n.kind in ("goto", "branch") else
+                      GOTO_ANY_RE.findall(n.a["text"]) if n.kind == "raw" else []):
+                refs[t] = refs.get(t, 0) + 1
+    return refs
+
+
+def flat(nodes: list[Node]) -> list[tuple[Node, list[Node]]]:
+    """Statements in execution order with the list that holds each: `line` and `block` contents are expanded,
+    other compound statements stay whole."""
+    out: list[tuple[Node, list[Node]]] = []
+    for n in nodes:
+        if n.kind in ("line", "block"):
+            out.extend(flat(n.body or []))
+        else:
+            out.append((n, nodes))
+    return out
+
+
+def successors(stmts: list[Node]) -> list[list[int]]:
+    """Successor indices of each flat statement (len(stmts) = function exit)."""
+    where = {n.a["name"]: i for i, n in enumerate(stmts) if n.kind == "label"}
+    exit_ = len(stmts)
+    out = []
+    for i, n in enumerate(stmts):
+        nxt = [i + 1] if i + 1 < len(stmts) else [exit_]
+        k = n.kind
+        if k == "goto":
+            out.append([where.get(n.a["target"], exit_)])
+        elif k == "branch":
+            out.append(nxt + [where.get(n.a["target"], exit_)])
+        elif k == "return":
+            out.append([exit_])
+        elif k == "expr" and TERMINAL_EXPR_RE.match(n.a["expr"]):
+            out.append([exit_])
+        elif k == "switch":
+            tg = [where.get(t, exit_) for c in n.body or [] for x in c.walk() if x.kind == "goto" for t in [x.a["target"]]]
+            out.append(sorted(set(tg)) + ([] if any(c.a["value"] == "default" for c in n.body or []) else nxt))
+        elif k in ("raw", "if", "dowhile", "case"):
+            tg = [where.get(t, exit_) for x in n.walk() for t in (
+                [x.a["target"]] if x.kind in ("goto", "branch") else GOTO_ANY_RE.findall(x.a["text"]) if x.kind == "raw" else [])]
+            out.append(nxt + sorted(set(tg)))
+        else:
+            out.append(nxt)
+    return out
+
+
+def liveness(f: Function, stmts: list[Node] | None = None) -> tuple[list[Node], list[frozenset[str]]]:
+    """Live-out sets of the function's flat top-level statements (backward dataflow to a fixpoint)."""
+    if stmts is None:
+        stmts = [n for n, _h in flat(f.body)]
+    local = f.locals
+    du = [defs_uses(n, local) for n in stmts]
+    # a compound statement or raw text may not run its writes: they do not kill
+    kills = [set() if n.kind in COMPOUND or n.kind == "raw" else d for n, (d, _u) in zip(stmts, du)]
+    succ = successors(stmts)
+    n = len(stmts)
+    live_in: list[frozenset[str]] = [frozenset()] * (n + 1)
+    live_out: list[frozenset[str]] = [frozenset()] * n
+    changed = True
+    while changed:
+        changed = False
+        for i in range(n - 1, -1, -1):
+            out = frozenset().union(*(live_in[s] for s in succ[i])) if succ[i] else frozenset()
+            inn = frozenset((out - kills[i]) | du[i][1])
+            if out != live_out[i] or inn != live_in[i]:
+                live_out[i], live_in[i] = out, inn
+                changed = True
+    return stmts, live_out
+
+
+def remove(n: Node, f: Function) -> bool:
+    """Removes `n` wherever it is in the tree; empties `line`/`block` containers it leaves behind."""
+    def rec(nodes: list[Node]) -> bool:
+        for i, c in enumerate(nodes):
+            if c is n:
+                del nodes[i]
+                return True
+            for sub in (c.body, c.orelse):
+                if sub is not None and rec(sub):
+                    if c.kind in ("line", "block") and not c.body:
+                        del nodes[i]
+                    elif c.kind == "line" and len(c.body) == 1 and c.trail == "":
+                        only = c.body[0]
+                        only.indent, only.trail = c.indent, c.trail
+                        nodes[i] = only
+                    return True
+        return False
+    return rec(f.body)

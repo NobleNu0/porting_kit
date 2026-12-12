@@ -251,6 +251,14 @@ class LiftResult:
     tier_tag: str = "cfg"
     failure_reason: str = ""
     unsupported_mnemonics: list[str] = field(default_factory=list)
+    line_vas: dict[int, int] = field(default_factory=dict)  # cpp_code line -> the instruction that emitted it
+
+    @property
+    def ir(self):
+        """The function as a statement-level IR (sysvmatch.ir), each statement tagged with its instruction."""
+        from sysvmatch import ir
+
+        return ir.parse_function(self.cpp_code, self.line_vas)
 
 
 def _ctype_u(sz: int) -> str:
@@ -1255,9 +1263,12 @@ def lift_function(
 
     unsupported: list[str] = []
     body_lines: list[str] = []
+    body_vas: list[int] = []  # parallel to body_lines: the instruction being lifted when the line was emitted
+    cur_va = [va]
 
     def emit(line: str) -> None:
         body_lines.append("    " + line)
+        body_vas.append(cur_va[0])
 
     def write_reg_stmt(reg_id: int, expr: str) -> str:
         rn = insns[0].reg_name(reg_id)
@@ -1460,8 +1471,10 @@ def lift_function(
         return "return rax;"
 
     for idx, insn in enumerate(insns):
+        cur_va[0] = insn.address
         if insn.address in block_starts:
             body_lines.append(f"__LBL_{insn.address:08x}__")
+            body_vas.append(insn.address)
         if insn.address in elide_addrs:
             continue
 
@@ -2996,13 +3009,16 @@ def lift_function(
         )
 
     final_body: list[str] = []
-    for bl in body_lines:
+    final_vas: list[int] = []
+    for bl, bva in zip(body_lines, body_vas):
         if bl.startswith("__LBL_") and bl.endswith("__"):
             lva = int(bl[6:14], 16)
             if lva in used_labels:
                 final_body.append(f"L_{lva:08x}:;")
+                final_vas.append(bva)
         else:
             final_body.append(bl)
+            final_vas.append(bva)
 
     # Guarantee every control path ends in a return statement (-Werror,-Wreturn-type)
     last_non_label = ""
@@ -3071,6 +3087,12 @@ def lift_function(
         hdr.append(f"    svm::wr<uint64_t>(rsp + {k * 8}ULL, a_stk{k});")
     hdr.append("    rsp -= 8ULL; // simulated return address slot at entry")
     cpp_code = "\n".join(hdr + final_body + ["}", ""])
+    line_vas: dict[int, int] = {}
+    ln_no = sum(h.count("\n") + 1 for h in hdr)
+    for bl, bva in zip(final_body, final_vas):
+        for k in range(bl.count("\n") + 1):
+            line_vas[ln_no + k] = bva
+        ln_no += bl.count("\n") + 1
 
     return LiftResult(
         ok=True,
@@ -3089,4 +3111,5 @@ def lift_function(
         orig_frame_size=orig_frame_size,
         caller_arg_masks=caller_arg_masks,
         tier_tag="cfg",
+        line_vas=line_vas,
     )
