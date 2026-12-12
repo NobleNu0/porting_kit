@@ -96,13 +96,18 @@ def forward_declaration(lines: list[str], start: int) -> str:
 
 
 def function_unit(lines: list[str], spans: list[tuple[int, int, int]], va: int) -> str:
-    """The translation unit that checks one function: shard prologue, declarations of the others, the body."""
-    first = min((si for _v, si, _e in spans), default=len(lines))
+    """The translation unit that checks one function: every top-level line outside the shard's function bodies
+    (the prologue, and declarations kept next to the function that needs them, such as `returns_twice` ones),
+    declarations of the other functions, then the body."""
     body = next((lines[si : ej + 1] for v, si, ej in spans if v == va), None)
     if body is None:
         raise KeyError(f"0x{va:08x} is not defined in this shard")
+    inside = bytearray(len(lines))
+    for _v, si, ej in spans:
+        inside[si : ej + 1] = b"\x01" * (ej + 1 - si)
+    outside = [ln for i, ln in enumerate(lines) if not inside[i]]
     decls = [forward_declaration(lines, si) for v, si, _e in spans if v != va]
-    return "\n".join(lines[:first] + decls + body) + "\n"
+    return "\n".join(outside + decls + body) + "\n"
 
 
 def function_text(lines: list[str], spans: list[tuple[int, int, int]], va: int) -> str:
@@ -218,9 +223,12 @@ def gate_shard(raw_text: str, checker: Checker, cache: dict[str, dict] | None = 
 
     raw_lines = raw_text.splitlines()
     raw_spans = shard_function_spans(raw_lines)
+    # Functions with exception landing pads ship raw: the check compiles without exceptions, where the landing
+    # pads are dead code, so its evidence would not cover them.
+    pinned = {va: ALL_PASSES for va, _s, _e in raw_spans if "SVM_EH_TRY" in function_text(raw_lines, raw_spans, va)}
     applied: dict[int, list[str]] = {}
-    txt0, st0, l0, s0 = run({}, applied)
-    disabled: dict[int, frozenset[str]] = {}
+    txt0, st0, l0, s0 = run(dict(pinned), applied)
+    disabled: dict[int, frozenset[str]] = dict(pinned)
     verdicts: dict[int, Verdict] = {}
     for va, _si, _ej in raw_spans:
         raw_fn = function_text(raw_lines, raw_spans, va)

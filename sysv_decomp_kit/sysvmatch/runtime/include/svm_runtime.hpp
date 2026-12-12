@@ -575,3 +575,33 @@ struct alignas(32) Ymm {
 static_assert(sizeof(Ymm) == 32);
 
 } // namespace svm
+
+// ---- C++ exceptions (sysvmatch.eh_tables). A call that the guest's exception table covers is lifted as
+//   SVM_EH_TRY { call } SVM_EH_CATCH { static constexpr svm::eh::Action _eh[] = {...};
+//                                      if (SVM_EH_LAND(_eh)) goto landing_pad; SVM_EH_RETHROW; }
+// With -fexceptions a guest exception (thrown by the runtime's __cxa_throw, svm_eh.hpp) enters the landing pad
+// with rax and rdx as the guest expects. Without it the landing pads are unreachable and nothing is referenced.
+namespace svm {
+struct GuestException {
+    void* hdr;
+};
+namespace eh {
+struct Action {
+    int32_t filter;  // > 0 catch clause, 0 cleanup, < 0 exception specification (never matched)
+    uint32_t kind;   // 0 catch-all, 1 typeinfo at guest RVA ref, 2 pointer to typeinfo stored at guest RVA ref
+    uint64_t ref;
+};
+bool land(const GuestException& gx, const Action* acts, unsigned n, uint64_t& rax, uint64_t& rdx);
+}  // namespace eh
+}  // namespace svm
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+#  define SVM_EH_TRY try
+#  define SVM_EH_CATCH catch (::svm::GuestException & svm_gx_)
+#  define SVM_EH_LAND(A) ::svm::eh::land(svm_gx_, A, sizeof(A) / sizeof((A)[0]), rax, rdx)
+#  define SVM_EH_RETHROW throw
+#else
+#  define SVM_EH_TRY
+#  define SVM_EH_CATCH if (false)
+#  define SVM_EH_LAND(A) ((void)(A), false)
+#  define SVM_EH_RETHROW ((void)0)
+#endif

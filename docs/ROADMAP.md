@@ -387,6 +387,22 @@ With no original unwind tables mapped, guest C++ exceptions need native ones.
 - `setjmp`/`longjmp` already work through `returns_twice` bridges; add a test.
 - Test: a synthetic ELF that throws across two frames, with a cleanup pad and a typed catch.
 
+**Status: done for the Linux host** (`sysvmatch.eh_tables`, `runtime/include/svm_eh.hpp`). The lifter roots each
+landing pad in the CFG and emits a covered call as `SVM_EH_TRY { call } SVM_EH_CATCH { ... goto landing_pad; }`
+with the call site's actions inlined; a catch type is resolved at lift time to a typeinfo in the guest image or
+to the slot the loader fills (a GOT entry for an imported typeinfo). Type matching compares names and walks
+public bases, adjusting the object pointer (virtual bases included). `fuse` compiles units with landing pads, and
+its support unit, with `-fexceptions`; the standalone loader sends the guest's `__cxa_*` and `_Unwind_Resume`
+imports to the shims. `tests/test_exceptions.py` throws across two frames through a cleanup pad, catches by
+derived class, base class and value, rethrows, and longjmps back into a lifted caller, in a plain and a
+de-obfuscated build.
+
+Not covered: landing pads outside the function's own range (GCC's `.cold` parts: those calls are not wrapped),
+exception specifications (negative filters never match), derived-to-base conversion for pointer catches, host
+exceptions (such as `std::bad_alloc` from the host's `operator new`) inside guest code, and `build_corpus`
+(compiled without exceptions, so its landing pads stay dead code). De-obfuscation leaves functions with landing
+pads raw: its check compiles without exceptions.
+
 ### 3.5 A standalone run in CI (M)
 
 The four boot-found bugs would have been caught by any standalone run. CI should do one.
@@ -435,7 +451,8 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 
 ### Exit criteria
 
-- CI builds and runs a standalone corpus, including a C++ exception test.
+- CI builds and runs a standalone corpus, including a C++ exception test. **Met** (`test_fuse_standalone`,
+  `test_exceptions`).
 - The ABI risk ledger is empty for the synthetic corpus, and `--strict-abi` is on in CI. **Met**
   (`test_abi_kinds`, run by the Linux CI job).
 - A forced fault in a test prints its guest VA.

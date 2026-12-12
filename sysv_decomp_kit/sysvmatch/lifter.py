@@ -514,19 +514,23 @@ def _disasm_cfg(
     va: int,
     elf_bytes: bytes | None,
     va_to_off_fn,
+    extra_roots: tuple[int, ...] = (),
 ) -> tuple[list[CsInsn], dict[int, list[int]], set[int], bool]:
-    """Recursive-descent CFG disassembler ignoring inline switch tables and trailing padding."""
+    """Recursive-descent CFG disassembler ignoring inline switch tables and trailing padding.
+
+    `extra_roots` are blocks reached other than by a jump (exception landing pads)."""
     func_end = va + len(code)
     decoded: dict[int, CsInsn] = {}
     jump_tables: dict[int, list[int]] = {}
-    block_starts: set[int] = {va}
+    extra_roots = tuple(r for r in extra_roots if va < r < func_end)
+    block_starts: set[int] = {va, *extra_roots}
     visited_starts: set[int] = set()
     inline_data: list[tuple[int, int]] = []
     tb_starts = _prescan_inline_tables(code, va)
     tb_start_set = set(tb_starts)
-    block_history: dict[int, list[CsInsn]] = {va: []}
+    block_history: dict[int, list[CsInsn]] = {va: [], **{r: [] for r in extra_roots}}
     all_leas: dict[str, int] = {}
-    work: list[int] = [va]
+    work: list[int] = [va, *extra_roots]
 
     def _in_inline_data(addr: int) -> bool:
         return any(lo <= addr < hi for lo, hi in inline_data)
@@ -976,7 +980,14 @@ def lift_function(
     """Lift one SysV-AMD64 function (machine code `code` at RVA `va`) to freestanding C++20."""
     sym = symbol or f"cand_{va:08x}"
     func_end = va + len(code)
-    insns, jump_tables, block_starts, decoded_ok = _disasm_cfg(code, va, elf_bytes, va_to_off_fn)
+    try:
+        from sysvmatch.eh_tables import function_eh
+
+        eh = function_eh(va)
+    except Exception:
+        eh = None
+    insns, jump_tables, block_starts, decoded_ok = _disasm_cfg(
+        code, va, elf_bytes, va_to_off_fn, tuple(eh.landing_pads) if eh else ())
     if not decoded_ok or not insns:
         return LiftResult(ok=False, va=va, symbol=sym, failure_reason="disasm_incomplete")
 
@@ -1615,16 +1626,25 @@ def lift_function(
                     call_e = f"reinterpret_cast<{_fn_ptr_type(fn_ret, ind_ns)}>(reinterpret_cast<uintptr_t>({t_expr}))({_call_args_str(ind_ns)})"
 
                 if ck == "xmm2":
-                    emit(
+                    call_stmt = (
                         f"{{ auto _rv = {call_e}; ymm[0].lo = svm::Xmm::from_f64(_rv.x0); ymm[0].hi = svm::Xmm{{}}; "
                         "ymm[1].lo = svm::Xmm::from_f64(_rv.x1); ymm[1].hi = svm::Xmm{}; } rax = 0ULL; rdx = 0ULL;"
                     )
                 elif ck == "xmm":
-                    emit(f"ymm[0].lo = svm::Xmm::from_ps({call_e}); ymm[0].hi = svm::Xmm{{}}; rax = 0ULL; rdx = 0ULL;")
+                    call_stmt = f"ymm[0].lo = svm::Xmm::from_ps({call_e}); ymm[0].hi = svm::Xmm{{}}; rax = 0ULL; rdx = 0ULL;"
                 elif ck == "i128":
-                    emit(f"{{ auto _rv = {call_e}; rax = _rv.rax; rdx = _rv.rdx; }} ymm[0] = svm::Ymm{{}};")
+                    call_stmt = f"{{ auto _rv = {call_e}; rax = _rv.rax; rdx = _rv.rdx; }} ymm[0] = svm::Ymm{{}};"
                 else:
-                    emit(f"rax = {call_e}; rdx = 0ULL; ymm[0] = svm::Ymm{{}};")
+                    call_stmt = f"rax = {call_e}; rdx = 0ULL; ymm[0] = svm::Ymm{{}};"
+                site = eh.site_for_call(insn.address, insn.size) if eh else None
+                if site is not None and va < site.landing_pad < func_end and site.landing_pad in idx_by_addr:
+                    # a guest exception thrown below this call enters the landing pad (svm_eh.hpp)
+                    used_labels.add(site.landing_pad)
+                    acts = ", ".join(f"{{{a.filter}, {a.kind}u, 0x{a.ref:x}ULL}}" for a in site.actions)
+                    emit(f"SVM_EH_TRY {{ {call_stmt} }} SVM_EH_CATCH {{ static constexpr svm::eh::Action _eh[] = {{{acts}}}; "
+                         f"rsp += 8ULL; if (SVM_EH_LAND(_eh)) goto L_{site.landing_pad:08x}; SVM_EH_RETHROW; }}")
+                else:
+                    emit(call_stmt)
                 emit("rsp += 8ULL;")
                 # Zero caller-saved dead scratch registers identically to sysv_mock_common_entry
                 emit("rdi = 0ULL; rsi = 0ULL; rcx = 0ULL; r8 = 0ULL; r9 = 0ULL; r10 = 0ULL; r11 = 0ULL;")

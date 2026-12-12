@@ -41,7 +41,13 @@ inline bool protect(std::uint64_t addr, std::size_t size, Prot prot) {
     const int p = prot == Prot::NoAccess ? PROT_NONE : prot == Prot::ReadOnly ? PROT_READ : PROT_READ | PROT_WRITE;
     return mprotect(reinterpret_cast<void*>(addr), size, p) == 0;
 }
-inline void* resolve_import(const char* name, bool /*weak*/) { return dlsym(RTLD_DEFAULT, name); }
+// The guest's C++ exception runtime goes to the corpus's shims (svm_eh.hpp) when it has them.
+extern "C" void* svm_eh_shim(const char* name) __attribute__((weak));
+inline void* resolve_import(const char* name, bool /*weak*/) {
+    if (svm_eh_shim)
+        if (void* s = svm_eh_shim(name)) return s;
+    return dlsym(RTLD_DEFAULT, name);
+}
 
 inline StandalonePlatform platform() {
     StandalonePlatform pf{};

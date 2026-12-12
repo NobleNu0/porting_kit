@@ -159,6 +159,11 @@ def plt_slot(read, va: int) -> int | None:
     return va + i + 6 + disp
 
 
+def with_exceptions(flags: list[str]) -> list[str]:
+    """Flags for a unit with guest exception landing pads (SVM_EH_TRY) or the exception runtime."""
+    return ["-fexceptions" if f == "-fno-exceptions" else f for f in flags]
+
+
 def support_source(defined: dict[int, Definition], sizes: dict[int, int], missing: list[int],
                    codeptrs: set[int], coverage: bool, plt: dict[int, int] | None = None,
                    image_base: int = 0) -> str:
@@ -172,6 +177,8 @@ def support_source(defined: dict[int, Definition], sizes: dict[int, int], missin
         "#include <cstdlib>",
         "#define SVM_FAULT_IMPLEMENTATION",
         '#include "svm_fault.hpp"',
+        "#define SVM_EH_IMPLEMENTATION",
+        '#include "svm_eh.hpp"',
     ]
     if coverage:
         lines += ["#define SVM_COVERAGE_IMPLEMENTATION", '#include "svm_coverage.hpp"']
@@ -326,7 +333,7 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
         dst.parent.mkdir(parents=True, exist_ok=True)
         if not dst.exists() or dst.read_text("utf-8") != text:
             dst.write_text(text, encoding="utf-8")
-        sources.append((dst, out_dir / "obj" / f"{i:05d}_{rel.stem}.o", cflags))
+        sources.append((dst, out_dir / "obj" / f"{i:05d}_{rel.stem}.o", with_exceptions(cflags) if "SVM_EH_TRY" in text else cflags))
 
     from sysvmatch import abi_check
 
@@ -345,7 +352,7 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
     support_text = support_source(defined, sizes, missing, codeptrs, coverage, plt, tgt.image_base)
     if not support.exists() or support.read_text("utf-8") != support_text:
         support.write_text(support_text, encoding="utf-8")
-    support_flags = [f for f in cflags if f not in COVERAGE_CFLAGS] + (list(NO_COVERAGE_CFLAGS) if coverage else [])
+    support_flags = with_exceptions([f for f in cflags if f not in COVERAGE_CFLAGS] + (list(NO_COVERAGE_CFLAGS) if coverage else []))
     sources.append((support, out_dir / "obj" / "svm_corpus_support.o", support_flags))
 
     objects, record, rebuilt = compile_sources(sources, cxx, jobs or (os.cpu_count() or 4), prev.get("objects", {}))

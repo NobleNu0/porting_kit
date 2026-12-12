@@ -370,3 +370,75 @@ API int zoo_run(int k) {
     return r;
 }
 """
+
+
+# Exceptions that cross two frames, with a cleanup pad, typed catches (derived, base, int) and a rethrow; and a
+# setjmp/longjmp pair.
+EH_CXX = r"""
+#include <setjmp.h>
+#define API extern "C" __attribute__((visibility("default"), noinline))
+#define NI __attribute__((noinline))
+
+static volatile int g_cleanups;
+
+struct Error {
+    int code;
+    NI explicit Error(int c) : code(c) {}
+    NI virtual ~Error() { g_cleanups = g_cleanups + 1000; }
+    NI virtual int weight() const { return code; }
+};
+struct BadInput : Error {
+    NI explicit BadInput(int c) : Error(c * 10) {}
+    NI int weight() const override { return code + 1; }
+};
+struct Guard {
+    NI Guard() { g_cleanups = g_cleanups + 1; }
+    NI ~Guard() { g_cleanups = g_cleanups + 10; }
+};
+
+NI int parse(int x) {
+    if (x < 0) throw BadInput(-x);
+    if (x == 0) throw 7;
+    if (x == 99) throw Error(5);
+    return x * 3;
+}
+NI int middle(int x) {
+    Guard g;
+    return parse(x) + 1;
+}
+
+API int eh_run(int x) {
+    try {
+        return middle(x);
+    } catch (const BadInput& e) {
+        return 1000 + e.weight();
+    } catch (const Error& e) {
+        return 2000 + e.weight();
+    } catch (int v) {
+        return 3000 + v;
+    }
+}
+API int eh_rethrow(int x) {
+    try {
+        try {
+            return middle(x);
+        } catch (const Error&) {
+            g_cleanups = g_cleanups + 100000;
+            throw;
+        }
+    } catch (const Error& e) {
+        return 4000 + e.weight();
+    }
+}
+API int eh_cleanups(void) { return g_cleanups; }
+
+static jmp_buf g_jb;
+NI void jump_back(int v) { longjmp(g_jb, v); }
+API int sj_run(int v) {
+    volatile int seen = 0;
+    if (int r = setjmp(g_jb)) return r * 100 + seen;
+    seen = 7;
+    jump_back(v);
+    return -1;
+}
+"""
