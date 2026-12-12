@@ -150,13 +150,13 @@ def corpus(request, tmp_path_factory):
     return t, funcs, work
 
 
-def _build_host(t, work, name, coverage=False, deobfuscate="off"):
+def _build_host(t, work, name, coverage=False, deobfuscate="off", portable=False):
     from sysvmatch import fuse, guest_bundle
     from sysvmatch import target as T
 
     T.set_target(t)
     out = work / name
-    res = fuse.fuse(complete=True, coverage=coverage, out_dir=out, jobs=4, deobfuscate=deobfuscate)
+    res = fuse.fuse(complete=True, coverage=coverage, out_dir=out, jobs=4, deobfuscate=deobfuscate, portable=portable)
     bundle = out / "svm_guest_data.bin"
     assert guest_bundle.main(["--complete", "--out", str(bundle), "--report", str(out / "guest_data_v2.json")]) == 0
     main_objs = hb.compile_units(out, {"host_main": HOST_MAIN})
@@ -248,6 +248,18 @@ def test_fused_host_matches_the_original_library(host):
     remapped, unresolved, exec_maps = (int(x) for x in head.split()[1::2])
     assert remapped >= 4 and unresolved == 0 and exec_maps == 0, head
     assert results == _reference(t, CALLS)
+
+
+@pytest.mark.skipif(not os.environ.get("SIMDE_INCLUDE"), reason="needs $SIMDE_INCLUDE (the SIMDe headers)")
+def test_portable_runtime_matches_the_original_library(corpus):
+    """The runtime's portable paths, which an ARM64 build compiles (x86 intrinsics through SIMDe, no inline
+    assembly), run on this host and give the original library's answers (roadmap 3.7)."""
+    t, funcs, work = corpus
+    res, exe, bundle = _build_host(t, work, "build_portable", portable=True)
+    assert "-DSVM_FORCE_PORTABLE_RUNTIME" in res.manifest["objects"][next(iter(res.manifest["objects"]))]["flags"]
+    run = subprocess.run([str(exe), str(bundle), *_argv(funcs, CALLS)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.split("\n")[1:-1] == _reference(t, CALLS)
 
 
 def test_deobfuscated_host_matches_the_original_library(corpus):

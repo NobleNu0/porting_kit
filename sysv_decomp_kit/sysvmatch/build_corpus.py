@@ -312,9 +312,8 @@ def build_cflags(
     if coverage:
         flags.extend(COVERAGE_CFLAGS)
     if arch == "arm64":
-        flags.extend([
-            "--target=aarch64-pc-windows-msvc",
-        ])
+        # Windows on ARM by default; $SYSVMATCH_ARM64_TARGET picks another triple (e.g. aarch64-linux-gnu).
+        flags.append(f"--target={os.environ.get('SYSVMATCH_ARM64_TARGET') or 'aarch64-pc-windows-msvc'}")
         # ARM64 hosts map the x86 intrinsics in svm_runtime.hpp through SIMDe (MIT, header-only):
         # point $SIMDE_INCLUDE at the directory that contains simde/.
         if os.environ.get("SIMDE_INCLUDE"):
@@ -985,18 +984,27 @@ def _init_deobf_worker(
         _DEOBF_GATE = None
 
 
+def prepare_shard_text(raw_txt: str, shard: Path, superseded_vas: frozenset[int] | None,
+                       def_nstk: dict[int, int] | None) -> tuple[str, int, int]:
+    """A shard as the corpus builds it: definitions an override supersedes are dropped (except from override
+    shards themselves) and, in --complete, call sites are widened to their callee's stack arity. Returns the
+    text and the call sites widened and skipped."""
+    if superseded_vas and shard.parent.name not in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
+        raw_txt, _n_dropped = strip_superseded_defs(raw_txt, superseded_vas)
+    n_widened = n_wskip = 0
+    if def_nstk:
+        raw_txt, n_widened, n_wskip = reconcile_call_arity(raw_txt, def_nstk)
+    return raw_txt, n_widened, n_wskip
+
+
 def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int], list[int], list[int], list[dict], dict]:
     src_s, dst_s, rebuild = task
     src_p = Path(src_s)
     dst_p = Path(dst_s)
     assert _DEOBF_SYMS is not None
     sym_map, struct_layouts = _DEOBF_SYMS
-    raw_txt = src_p.read_text("utf-8", errors="replace")
-    if _DEOBF_SUPERSEDED_VAS and src_p.parent.name not in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
-        raw_txt, _n_dropped = strip_superseded_defs(raw_txt, _DEOBF_SUPERSEDED_VAS)
-    n_widened = n_wskip = 0
-    if _DEOBF_DEF_NSTK:
-        raw_txt, n_widened, n_wskip = reconcile_call_arity(raw_txt, _DEOBF_DEF_NSTK)
+    raw_txt, n_widened, n_wskip = prepare_shard_text(src_p.read_text("utf-8", errors="replace"), src_p,
+                                                     _DEOBF_SUPERSEDED_VAS, _DEOBF_DEF_NSTK)
     verdicts: list[dict] = []
     cache_updates: dict = {}
     if "SVM_RW_FORWARD(" in raw_txt:  # hand-written rewrites: parity is their evidence, the passes leave them alone
@@ -1693,11 +1701,39 @@ def stage_deobfuscate(ctx: BuildContext, col: Collected, sc: ShardScan, d: Dispa
         if all(dp.exists() for dp in deobf_paths):
             res.bridge_callees = {int(hva, 16) for _rt, hva in CALLEE_RE.findall(pic_text)}
             for dp in deobf_paths:
-                res.bridge_callees.update(int(hva, 16) for _rt, hva in CALLEE_RE.findall(dp.read_text("utf-8", errors="replace")))
+                txt = dp.read_text("utf-8", errors="replace")
+                res.bridge_callees.update(int(hva, 16) for _rt, hva in CALLEE_RE.findall(txt))
+                if sup.codeptr_vas:  # written by an earlier build: find the native pointers they use
+                    ts.codeptr_used.update(va for va in (int(h, 16) for h in _CODEPTR_USE_RE.findall(txt))
+                                           if va in sup.codeptr_vas)
             res.compile_shards = deobf_paths
-    if superseded_vas and res.compile_shards is shards:
+    if res.compile_shards is shards and args.complete:
+        res.compile_shards = text_pass_into(shards, sup, ts, ctx.out_dir / "decomp_text")
+    elif superseded_vas and res.compile_shards is shards:
         res.compile_shards = strip_superseded_into(shards, superseded_vas, ctx.out_dir / "decomp_stripped")
     return res
+
+
+_CODEPTR_USE_RE = re.compile(r"(?<![A-Za-z0-9_])svm_fp_([0-9a-fA-F]{8})\b")
+
+
+def text_pass_into(shards: list[Path], sup: Supersede, ts: TextStats, out_dir: Path) -> list[Path]:
+    """--complete without de-obfuscation: the same text passes the de-obfuscation workers apply (superseded
+    bodies dropped, call sites widened, function addresses made native pointers), into `out_dir`."""
+    out: list[Path] = []
+    superseded = frozenset(sup.vas) or None
+    for sp in shards:
+        txt, n_w, n_s = prepare_shard_text(sp.read_text("utf-8", errors="replace"), sp, superseded,
+                                           sup.def_nstk or None)
+        if sup.codeptr_vas:
+            txt, used = rewrite_code_ptrs(txt, sup.codeptr_vas)
+            ts.codeptr_used |= used
+        ts.arity_widened += n_w
+        ts.arity_skipped += n_s
+        dst = out_dir / sp.parent.name / sp.name
+        write_if_changed(dst, txt)
+        out.append(dst)
+    return out
 
 
 def bridge_text(callees: Iterable[int], sym_by_va: dict[int, str], def_sig_by_va: dict[int, tuple[str, str, int]],
@@ -1750,7 +1786,8 @@ def bridge_text(callees: Iterable[int], sym_by_va: dict[int, str], def_sig_by_va
                                      f"(g_svm_plt_dispatch[{plt_map[cva]}])({call_args});", "}"])
             else:
                 cnt["orig"] += 1
-                if arch == "arm64":
+                missing_guest_vas.append(cva)
+                if arch == "arm64" or complete:  # no original .text to jump into
                     void_all = " ".join(f"(void){pn};" for pn in param_names)
                     pbridge_defs.extend([head, f"    {void_all}",
                                          f"    svm_lift_fault(4u, 0x{cva:08x}ULL, 0);  // SVM_FAULT_MISSING_FN", "}"])
@@ -1904,8 +1941,13 @@ def exports_text(table_entries: list[tuple[int, int, int, str]], n_plt: int, dll
             "// Standalone default for each dispatch hook = its lifted C++20 body (overrides replace it).",
             f"static void* const kNativeHookDefaults[{len(_NATIVE_HOOK_RVAS)}] = {{{hook_defaults}}};",
             "",
+            "#if defined(__x86_64__) || defined(_M_X64)",
+            "#define SVM_MISSING_FN_ABI __attribute__((sysv_abi))  // entered from the asm bridges with rva in edi",
+            "#else",
+            "#define SVM_MISSING_FN_ABI",
+            "#endif",
             'extern "C" void* g_svm_missing_guest_handler = nullptr;',
-            'extern "C" [[noreturn]] __attribute__((sysv_abi)) void svm_missing_guest_fn(std::uint64_t rva) {',
+            'extern "C" [[noreturn]] SVM_MISSING_FN_ABI void svm_missing_guest_fn(std::uint64_t rva) {',
             "    using Handler = void (*)(std::uint64_t);",
             "    if (g_svm_missing_guest_handler) reinterpret_cast<Handler>(g_svm_missing_guest_handler)(rva);",
             "    svm_lift_fault(4u, rva, 0);  // SVM_FAULT_MISSING_FN",
@@ -2198,11 +2240,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
-    if args.complete and args.arch != "x86_64":
-        raise SystemExit("--complete currently targets x86_64")
     _init_paths(args.complete)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    out_dir = (_root() / "build_arm64") if args.arch == "arm64" else BUILD_DIR
+    # ARM64 builds write their own objects; a standalone one reuses the x86-64 build's de-obfuscated shards
+    # when they exist (the passes and their checks run on the x86-64 build host).
+    out_dir = (_root() / ("build_complete_arm64" if args.complete else "build_arm64")) if args.arch == "arm64" else BUILD_DIR
     ctx = BuildContext(
         args=args, out_dir=out_dir, obj_dir=out_dir / "decomp_objs", pch=out_dir / f"svm_runtime_{args.arch}.hpp.pch",
         # Extra runtime_hook_vas patch original .text, which a standalone build never maps: keep only dispatch hooks.

@@ -10,6 +10,12 @@ lines; each such change is listed here, and formats are documented in `sysv_deco
 - `build_corpus` runs as stages (roadmap 3.6) and writes `<build>/build_manifest.json`: per stage, its counts
   and the SHA-256 of each file it wrote. Objects are rebuilt by content key (`<obj>.key`) instead of mtime, so
   a rerun on the same inputs compiles nothing. Generated output is unchanged.
+- `build_corpus --complete --arch arm64` (roadmap 3.7) builds the standalone corpus into
+  `build_complete_arm64/`; `$SYSVMATCH_ARM64_TARGET` picks the triple. Standalone builds without
+  de-obfuscation now apply the text passes (native code pointers, widened call sites) into `decomp_text/`,
+  and portable bridges in a standalone build trap on a missing function instead of jumping into the image.
+- `fuse --portable` builds the runtime's portable paths (SIMDe, no inline assembly) for the host, so the code
+  an ARM64 build compiles can be run and checked on x86-64.
 
 ## 0.1.0 (2026-12-12)
 

@@ -120,8 +120,8 @@ Written by `sysvmatch.fuse` after every run and read by the next one:
 
 ## Build manifest (`<build>/build_manifest.json`)
 
-Written by `sysvmatch.build_corpus` into its build directory (`build_win/`, `build_complete/` or
-`build_arm64/`) as each stage ends, so a failed build shows the last stage that finished. `stages` lists them in
+Written by `sysvmatch.build_corpus` into its build directory (`build_win/`, `build_complete/`, `build_arm64/`
+or `build_complete_arm64/`) as each stage ends, so a failed build shows the last stage that finished. `stages` lists them in
 order: `collect`, `scan`, `dispatch`, `supersede`, `pic`, `deobfuscate`, `bridges`, `report` (de-obfuscating
 builds only), `exports`, `compile` and `link` (not with `--compile-only`). Each has:
 

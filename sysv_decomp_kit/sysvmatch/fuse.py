@@ -62,7 +62,10 @@ CALLEE_RE = re.compile(r"(?<![A-Za-z0-9_])__svm_va_([0-9a-fA-F]{8})\b")
 LIFTED_FIXED_PARAMS = 14  # 6 integer registers + 8 vector registers; the rest are stack slots
 
 
-def host_cflags(image_base: int, opt: str = "O2", march: str = "x86-64-v3", coverage: bool = False) -> list[str]:
+def host_cflags(image_base: int, opt: str = "O2", march: str = "x86-64-v3", coverage: bool = False,
+                portable: bool = False) -> list[str]:
+    """Host compiler flags. `portable` builds the runtime's portable paths, as an ARM64 build compiles them: x86
+    intrinsics through SIMDe ($SIMDE_INCLUDE) and no inline assembly, so an x86-64 host can run and check them."""
     flags = [
         "-std=c++20", f"-{opt}", "-ffp-contract=off", "-fno-exceptions", "-fno-rtti", "-fno-stack-protector",
         "-fPIC", f"-march={march}", f"-DSVM_FIXED_IMAGE_BASE=0x{image_base:x}ULL", "-DSVM_NAMED_FAULTS=1",
@@ -70,6 +73,11 @@ def host_cflags(image_base: int, opt: str = "O2", march: str = "x86-64-v3", cove
     ]
     if coverage:
         flags.extend(COVERAGE_CFLAGS)
+    if portable:
+        simde = os.environ.get("SIMDE_INCLUDE")
+        if not simde:
+            raise SystemExit("--portable needs $SIMDE_INCLUDE: the directory that contains simde/")
+        flags.extend(["-DSVM_FORCE_PORTABLE_SIMD", "-DSVM_FORCE_PORTABLE_RUNTIME", "-isystem", simde])
     return flags
 
 
@@ -359,7 +367,8 @@ class DeobfuscationNotProven(RuntimeError):
 def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int] = frozenset(), jobs: int = 0,
          out_dir: Path | None = None, cxx: str = "clang++", opt: str = "O2", march: str = "x86-64-v3",
          allow_unproven_groups: bool = False, deobfuscate: str = "off", strict_deobf: bool = False,
-         strict_abi: bool = False, record: list[int] | None = None, trace_dir: Path | None = None) -> FuseResult:
+         strict_abi: bool = False, record: list[int] | None = None, trace_dir: Path | None = None,
+         portable: bool = False) -> FuseResult:
     t0 = time.time()
     tgt = _T.get_target()
     out_dir = out_dir or (tgt.work_dir / "build_host")
@@ -389,7 +398,7 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
     codeptr_vas = frozenset(defined)
     src_dir = out_dir / "src"
     sources: list[tuple[Path, Path, list[str]]] = []
-    cflags = host_cflags(tgt.image_base, opt, march, coverage)
+    cflags = host_cflags(tgt.image_base, opt, march, coverage, portable)
     callees: set[int] = set()
     codeptrs: set[int] = set()
     stats_total = {"dropped": 0, "arity_widened": 0, "arity_skipped": 0}
@@ -545,6 +554,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict-abi", action="store_true", help="fail when the return-kind risk ledger is not empty")
     ap.add_argument("--record", action="append", default=[], metavar="VA",
                     help="record the inputs of this function when the host runs (repeatable; see svm_trace.hpp)")
+    ap.add_argument("--portable", action="store_true",
+                    help="build the runtime's portable paths (SIMDe, no inline assembly), as an ARM64 build does")
     ap.add_argument("--trace-dir", type=Path, default=None,
                     help="where recorded inputs go (default: <work>/traces/default; $SVM_TRACE_DIR overrides at run time)")
     args = ap.parse_args(argv)
@@ -557,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     res = fuse(complete=args.complete, coverage=args.coverage, excluded=frozenset(excluded), jobs=args.jobs,
                opt=args.opt_level, march=args.march, allow_unproven_groups=args.allow_unproven_groups,
                deobfuscate=args.deobfuscate, strict_deobf=args.strict_deobf, strict_abi=args.strict_abi,
-               record=[int(v, 16) for v in args.record], trace_dir=args.trace_dir)
+               record=[int(v, 16) for v in args.record], trace_dir=args.trace_dir, portable=args.portable)
     m = res.manifest
     d = m["deobfuscation"]
     if d["tier"] != "off":

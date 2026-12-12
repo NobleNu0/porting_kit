@@ -25,7 +25,7 @@ that runs the recompiled corpus with **no original machine code mapped**.
 | Audit | `audit_lifter` | Binary-only CFG audit: jump-table resolution that depends on register dataflow or on the table-base register, dynamic `rsp`, unresolved computed jumps. `--shards` reports stale bodies and writes their VAs for a re-lift. |
 | Fuse | `build_corpus`, `overrides` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). Re-lifts and rewrites listed in `shards/overrides/overrides.json` replace stale bodies (hybrid builds admit only proven ones). `--complete` builds the standalone corpus and widens call sites to each callee's stack arity. `--deobf-verify {obj,diff,none}` checks every de-obfuscated body (default `obj`); `--strict-deobf` and `--strict-abi` fail on an unproven body or a non-empty ABI risk ledger. Lifted code names its faults (`SVM_LIFT_FAULT`). |
 | Standalone | `extract_guest_data`, `guest_bundle`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle + header-only loader that maps it with zero executable guest pages, and a fault reporter for Linux and Windows. Version 1 (`extract_guest_data`) is PS4-shaped; version 2 (`guest_bundle`) takes any SysV ELF: data regions, RELATIVE relocations, imports by name, init/fini arrays. |
-| Fuse (Linux) | `fuse`, `runtime/include/svm_standalone_linux.hpp` | The corpus as native ELF objects for the machine it runs on, in stages with a manifest (unchanged objects are not rebuilt): dispatch table, native code pointers, PLT trampolines through the GOT, named stubs for missing functions, `--defsym` direct calls. `--deobfuscate {off,obj,diff}` de-obfuscates with the same per-body check; `--strict-deobf`, `--strict-abi`. Guest C++ exceptions reach their landing pads (`eh_tables`, `svm_eh.hpp`). `--record VA` builds a host that records the function's inputs for verification (`traces`, `svm_trace.hpp`). The header maps a version 2 bundle and runs it. |
+| Fuse (Linux) | `fuse`, `runtime/include/svm_standalone_linux.hpp` | The corpus as native ELF objects for the machine it runs on, in stages with a manifest (unchanged objects are not rebuilt): dispatch table, native code pointers, PLT trampolines through the GOT, named stubs for missing functions, `--defsym` direct calls. `--deobfuscate {off,obj,diff}` de-obfuscates with the same per-body check; `--strict-deobf`, `--strict-abi`. Guest C++ exceptions reach their landing pads (`eh_tables`, `svm_eh.hpp`). `--record VA` builds a host that records the function's inputs for verification (`traces`, `svm_trace.hpp`). `--portable` builds the runtime's portable paths (SIMDe, no inline assembly) as an ARM64 build compiles them, so this host can check them. The header maps a version 2 bundle and runs it. |
 | Rewrite | `overrides`, `runtime/include/svm_rewrite.hpp`, `parity`, `link_verify`, `mutate` | Hand-written C++ with natural signatures replaces one function or a group (boundary functions keep their address; absorbed helpers leave the corpus, and the build fails if anything outside still reaches one). `SVM_REWRITE(VA, fn)` generates the lifted-signature adapter. `parity` checks each boundary function against the original bytes, with source mutants for the gate, and commits `evidence=parity`. `link_verify` runs a lifted body with its lifted callees (`diff_sysv_linked`). |
 | Observe | `coverage`, `symbolize` | `build_corpus --coverage` records which guest functions a run executed; `coverage merge` combines runs and `batch_runner`/`lift_complete --coverage` work on executed functions first. `symbolize` maps fault logs to guest functions, shards and ledger entries. |
 
@@ -93,6 +93,8 @@ python3 -m sysvmatch.progress                                    # body kind by 
 `build_corpus` drives a COFF-targeting clang (`$SYSVMATCH_WIN_CLANGXX`, e.g. LLVM for Windows from WSL)
 and passes every path relative to the target `work_dir`. Set `SIMDE_INCLUDE` for ARM64 hosts (the runtime
 maps x86 intrinsics through [SIMDe](https://github.com/simd-everywhere/simde), MIT, not vendored here).
+`--arch arm64` (with `--complete` for a standalone corpus, into `build_complete_arm64/`) targets Windows on ARM
+unless `SYSVMATCH_ARM64_TARGET` names another triple.
 
 ## Environment variables
 
@@ -102,7 +104,8 @@ maps x86 intrinsics through [SIMDe](https://github.com/simd-everywhere/simde), M
 | `SYSVMATCH_CACHE` | Cache dir for the runtime PCH (default `sysvmatch/.cache`). |
 | `SYSVMATCH_GUEST_MARCH` | `-march` for sandbox candidate objects (default `btver2`, PS4 Jaguar). |
 | `SYSVMATCH_WIN_CLANGXX`, `SYSVMATCH_WIN_LLVM_LIB` | Windows toolchain for `build_corpus`. |
-| `SIMDE_INCLUDE` | Directory containing `simde/` for ARM64 builds. |
+| `SIMDE_INCLUDE` | Directory containing `simde/` for ARM64 builds and `fuse --portable`. |
+| `SYSVMATCH_ARM64_TARGET` | Target triple of `build_corpus --arch arm64` (default `aarch64-pc-windows-msvc`). |
 | `CXX` | Compiler for the sandbox server (default `clang++`). |
 | `SYSVMATCH_DEBUG_MUTANTS` | Print each mutant that survives the mutation gate, and how many extra parity cases ran. |
 

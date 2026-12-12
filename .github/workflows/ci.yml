@@ -39,7 +39,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        # g++-aarch64-linux-gnu: the C++ library headers clang needs to cross-compile the corpus for ARM64.
+        run: sudo apt-get update && sudo apt-get install -y clang lld g++-aarch64-linux-gnu
+      - name: SIMDe headers (x86 intrinsics on ARM64 and in portable builds; MIT, not vendored)
+        run: |
+          git clone --quiet --depth 1 --branch v0.8.2 https://github.com/simd-everywhere/simde "$RUNNER_TEMP/simde"
+          echo "SIMDE_INCLUDE=$RUNNER_TEMP/simde" >> "$GITHUB_ENV"
       - name: Install Python dependencies
         run: python -m pip install -r sysv_decomp_kit/requirements.txt pyflakes
       - name: No undefined names

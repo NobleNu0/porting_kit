@@ -530,6 +530,30 @@ stages (`strip_superseded_defs`, `reconcile_call_arity`, `rewrite_code_ptrs`).
 Lift the x86-64-only guard on `--complete`: portable missing-function bridge, portable `svm_fp_*`
 exports, portable alloca zone. CI cross-compiles the synthetic corpus for `aarch64`.
 
+**Status: done for building; not yet run on ARM64 hardware.** `build_corpus --complete --arch arm64` builds the
+standalone corpus into `build_complete_arm64/`:
+- its bridges are C++ tail calls, and a call to a function without a body traps with lift fault 4 and the
+  function's address (portable x86-64 bridges in a standalone build now do the same instead of jumping into
+  the image);
+- the missing-function handler takes SysV arguments only on x86-64;
+- `svm_fp_*` pointers and the alloca zone (`__builtin_alloca_with_align`) were already plain C++.
+
+A standalone build that does not de-obfuscate in this run (`--no-deobfuscate`, or any ARM64 build without
+earlier de-obfuscated shards to reuse) used to skip the text passes, so its shards kept image addresses for
+functions. It now runs the same passes the de-obfuscation workers run into `decomp_text/`: superseded bodies
+dropped, call sites widened, function addresses made native pointers. `$SYSVMATCH_ARM64_TARGET` picks the
+triple (default `aarch64-pc-windows-msvc`).
+
+CI installs the aarch64 C++ library headers and SIMDe, then builds the lifted synthetic corpus for
+`aarch64-linux-gnu`. `tests/test_build_corpus.py` checks that every object is an AArch64 ELF object, that the
+missing function's bridge traps and names it, and that each native pointer is defined. `fuse --portable` builds
+the runtime's portable paths (SIMDe intrinsics, no inline assembly), the code an ARM64 build compiles, for this
+host. `test_fuse_standalone` runs that host and gets the original library's answers.
+
+Not done: running a corpus on an ARM64 machine or under emulation. The Linux host header and `fuse`'s PLT
+trampolines are x86-64 assembly, so a native ARM64 Linux host needs AArch64 trampolines first. 3.8 covers
+memory ordering.
+
 ### 3.8 Memory ordering on weakly ordered hosts (investigation)
 
 Lifted code uses plain loads and stores. Guest code that relies on x86 total store ordering without a

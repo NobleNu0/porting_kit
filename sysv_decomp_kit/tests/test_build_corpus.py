@@ -1,16 +1,21 @@
-"""build_corpus as staged passes (roadmap 3.6).
+"""build_corpus as staged passes (roadmap 3.6) and the ARM64 standalone corpus (3.7).
 
-Unit tests for the pure stage functions, and a --compile-only build of a lifted synthetic corpus whose second
-run must compile nothing and record the same manifest.
+Unit tests for the pure stage functions; a --compile-only build of a lifted synthetic corpus whose second run
+must compile nothing and record the same manifest; and the same corpus built --complete for ARM64.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from conftest import KIT_ROOT, build_synthetic_target, needs_linux_x64_clang
 from synth import FUSE_C
@@ -88,8 +93,9 @@ def _manifest(path: Path) -> list[dict]:
     return stages
 
 
-@needs_linux_x64_clang
-def test_compile_only_build_is_staged_and_incremental(tmp_path):
+def _lifted(tmp_path: Path, extra_cxx_flags: str = "-fdeclspec -Wno-ignored-attributes"):
+    """The synthetic library with every function lifted, and the environment to run build_corpus on it. The
+    exports unit of an x86-64 build uses __declspec(dllexport), which a Linux clang accepts with -fdeclspec."""
     from sysvmatch.indexer import build_index
 
     t = build_synthetic_target(tmp_path, FUSE_C, ())
@@ -98,15 +104,20 @@ def test_compile_only_build_is_staged_and_incremental(tmp_path):
     vas = [va for (va,) in conn.execute("SELECT va FROM functions")]
     conn.close()
     (tmp_path / "all.txt").write_text("".join(f"{v:08x}\n" for v in vas))
-    # The exports unit uses __declspec(dllexport); a Linux clang accepts it with -fdeclspec.
     cxx = tmp_path / "clangxx"
-    cxx.write_text('#!/bin/sh\nexec clang++ -fdeclspec -Wno-ignored-attributes "$@"\n')
+    cxx.write_text(f'#!/bin/sh\nexec clang++ {extra_cxx_flags} "$@"\n')
     cxx.chmod(0o755)
     env = dict(os.environ, SYSVMATCH_TARGET=str(t.source), PYTHONPATH=str(KIT_ROOT), SYSVMATCH_WIN_CLANGXX=str(cxx))
     res = subprocess.run([sys.executable, "-m", "sysvmatch.lift_complete", "--va-file", str(tmp_path / "all.txt"),
                           "--out-dir", "shards/complete_unverified", "--workers", "2"],
                          env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
+    return t, env, vas
+
+
+@needs_linux_x64_clang
+def test_compile_only_build_is_staged_and_incremental(tmp_path):
+    t, env, vas = _lifted(tmp_path)
 
     out = t.work_dir / "build_complete"
     argv = [sys.executable, "-m", "sysvmatch.build_corpus", "--complete", "--compile-only", "--jobs", "2"]
@@ -130,3 +141,54 @@ def test_compile_only_build_is_staged_and_incremental(tmp_path):
     assert m1 == m2
     assert {st["name"]: st for st in second["stages"]}["compile"]["counts"]["rebuilt"] == 0
     assert objs1 == objs2 and objs1
+
+
+def _aarch64_cross_compiles() -> bool:
+    """clang can compile C++ for aarch64-linux-gnu here (the cross C++ library headers are installed)."""
+    if not shutil.which("clang++"):
+        return False
+    res = subprocess.run(["clang++", "--target=aarch64-linux-gnu", "-std=c++20", "-x", "c++", "-fsyntax-only", "-"],
+                         input="#include <cmath>\n#include <cstring>\n#include <cstdio>\n", capture_output=True, text=True)
+    return res.returncode == 0
+
+
+@needs_linux_x64_clang
+@pytest.mark.skipif(not os.environ.get("SIMDE_INCLUDE"), reason="needs $SIMDE_INCLUDE (the SIMDe headers)")
+def test_complete_corpus_builds_for_arm64(tmp_path):
+    """--complete --arch arm64: portable bridges that trap on a missing function, native code pointers without
+    de-obfuscation, and objects for an aarch64 target. Without an aarch64 cross toolchain, an x86-64 triple with
+    the runtime's portable paths forced stands in for it."""
+    cross = _aarch64_cross_compiles()
+    t, env, vas = _lifted(tmp_path, "" if cross else "-DSVM_FORCE_PORTABLE_SIMD -DSVM_FORCE_PORTABLE_RUNTIME")
+    env["SYSVMATCH_ARM64_TARGET"] = "aarch64-linux-gnu" if cross else "x86_64-linux-gnu"
+    # A called function left out of the corpus: its bridge traps and names it instead of jumping to the image.
+    called = sorted({int(h, 16) for p in (t.work_dir / "shards" / "complete_unverified").rglob("*.cpp")
+                     for h in re.findall(r"__svm_va_([0-9a-f]{8})\(", p.read_text())} & set(vas))
+    assert called
+    missing = called[0]
+    (tmp_path / "exclude.txt").write_text(f"{missing:08x}\n")
+    res = subprocess.run([sys.executable, "-m", "sysvmatch.build_corpus", "--complete", "--arch", "arm64",
+                          "--compile-only", "--no-deobfuscate", "--jobs", "2",
+                          "--exclude-file", str(tmp_path / "exclude.txt")],
+                         env=env, capture_output=True, text=True, cwd=str(KIT_ROOT))
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    out = t.work_dir / "build_complete_arm64"
+    stages = {st["name"]: st for st in json.loads((out / "build_manifest.json").read_text())["stages"]}
+    assert stages["dispatch"]["counts"]["entries"] == len(vas) - 1
+    assert stages["bridges"]["counts"]["orig"] >= 1  # with the PLT stubs: this target has no PLT map
+    assert not (out / "decomp_bridge.S").exists()
+    bridges = (out / "decomp_bridge_portable.cpp").read_text()
+    assert "SVM_MUSTTAIL return svm_va_" in bridges
+    assert f"svm_lift_fault(4u, 0x{missing:08x}ULL, 0);" in bridges
+    exports = (out / "decomp_dll_exports.cpp").read_text()
+    assert "__declspec" not in exports and "svm_missing_guest_fn" in exports
+    # Without de-obfuscation the text passes still run: function addresses become native pointers.
+    texts = [p.read_text() for p in (out / "decomp_text").rglob("*.cpp")]
+    used = sorted(re.findall(r'^extern "C" void\* const (svm_fp_[0-9a-f]{8}) =', exports, re.MULTILINE))
+    assert texts and used and all(any(u in tx for tx in texts) for u in used), used
+    machine = 183 if cross else 62  # EM_AARCH64, EM_X86_64
+    objs = list((out / "decomp_objs").glob("*.obj"))
+    assert len(objs) == stages["compile"]["counts"]["units"]
+    for o in objs:
+        head = o.read_bytes()[:20]
+        assert head[:4] == b"\x7fELF" and struct.unpack_from("<H", head, 18)[0] == machine, o.name
