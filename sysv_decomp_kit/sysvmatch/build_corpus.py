@@ -28,7 +28,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_compl
 from pathlib import Path
 
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RIP, X86_REG_RSP
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RSP
 
 from sysvmatch import overrides as _overrides
 from sysvmatch import target as _T
@@ -1051,13 +1051,28 @@ def main() -> None:
     shards, pic_dups = collect_shards(include_complete=args.complete)
     # Manifest-listed override bodies (re-lifts, rewrites) go first, so their definition wins; the bodies they
     # replace are stripped from the other shards below.
-    override_adm = _overrides.admit(
-        _overrides.load_manifest(shards_root()), _overrides.load_ledger(_T.db_path()),
-        complete=args.complete, allow_unproven_groups=args.allow_unproven_groups,
-    )
-    shards = override_adm.files + shards
+    override_adm = _overrides.admit_from_disk(shards_root(), _T.db_path(), complete=args.complete,
+                                              allow_unproven_groups=args.allow_unproven_groups)
+    # SVM_REWRITE lines are written out as explicit adapter definitions for the line-based passes below.
+    protos = _overrides.manifest_protos(override_adm.admitted)
+    expanded_dir = out_build_dir / "overrides_expanded" / OVERRIDES_DIR  # keeps the dir name the passes skip
+    override_files: list[Path] = []
+    for i, fp in enumerate(override_adm.files):
+        txt = fp.read_text("utf-8", errors="replace")
+        exp = _overrides.expand_rewrites(txt, protos)
+        if exp != txt:
+            expanded_dir.mkdir(parents=True, exist_ok=True)
+            fp = expanded_dir / f"{i:03d}_{fp.name}"
+            fp.write_text(exp, encoding="utf-8")
+        override_files.append(fp)
+    shards = override_files + shards
     for ob, why in override_adm.rejected:
         print(f"[win-dll] override 0x{ob.va:08x} ({ob.file.name}) not admitted: {why}", flush=True)
+    # Absorbed functions of admitted rewrite groups leave the corpus; nothing outside the group may reach them.
+    from sysvmatch.indexer import relative_relocs
+
+    _overrides.enforce_closed_groups(override_adm, shards + pic_dups, relative_relocs(_T.get_target()))
+    excluded_vas |= override_adm.absorbed
     if not shards:
         raise RuntimeError("No verified C++20 shards found")
 

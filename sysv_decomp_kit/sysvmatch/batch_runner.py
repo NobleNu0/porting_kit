@@ -38,7 +38,6 @@ from sysvmatch.seeding import (
 from sysvmatch.lifter import LiftResult, lift_function
 from sysvmatch.smt_prover import prove_smt_bin_equiv
 from sysvmatch.verify import (
-    VerifyOutcome,
     _compute_line_blocks,
     _elf_va_to_off,
     _extract_cov_blocks,

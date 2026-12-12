@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
+import sys
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from sysvmatch.elf_obj import (
@@ -988,6 +989,26 @@ def _run_case_with_repair(
 
 
 @dataclass
+class Candidate:
+    """A candidate other than the function's own lifted body (linked verification, parity of a rewrite).
+
+    `build(source)` compiles the candidate object with `source` as the root unit (None: the unchanged root) and
+    returns its bytes, or None when it does not compile. Functions in `closure` run unmocked on both sides: the
+    original runs their original code, the candidate object supplies its own bodies for them. `extra_calls` are calls
+    that leave the closure from inside it; they are mocked like the root's own calls."""
+
+    sym: str
+    source: str
+    build: Any
+    closure: frozenset[int] = frozenset()
+    extra_calls: frozenset[int] = frozenset()
+    lifted: bool = True
+    mutants: Any = None  # () -> [(name, source)] for non-lifted sources
+    compare_kind: str | None = None  # return comparison (sandbox ret kind: i32, bool, f32, void, ...); None: lifted kind
+    more_cases: Any = None  # (passing case dicts) -> extra case dicts, run before the mutation gate
+
+
+@dataclass
 class VerifyOutcome:
     va: int
     size: int
@@ -1012,7 +1033,13 @@ def verify_single_function(
     elf_bytes: bytes,
     sb: SysvSandboxClient | None,
     min_kill: float = 0.85,
+    candidate: Candidate | None = None,
+    tier: str = "diff_sysv",
 ) -> VerifyOutcome:
+    """Differential verification of `va` against the original bytes.
+
+    Without `candidate` the candidate is the function's own lifted body (tier `diff_sysv`). With one, it is that
+    object (linked verification, parity), checked with the same cases, mocks and mutation gate, under `tier`."""
     sym = f"cand_{va:08x}"
     lr = lift_function(va, code, symbol=sym, elf_bytes=elf_bytes, va_to_off_fn=_elf_va_to_off)
     if not lr.ok:
@@ -1022,7 +1049,13 @@ def verify_single_function(
             kill_rate=0.0, cases_run=0, reason=lr.failure_reason,
         )
 
-    ok_cc, obj_bytes, cc_err = compile_sysv_obj(lr.cpp_code)
+    if candidate is not None and candidate.compare_kind:
+        lr.ret_kind = candidate.compare_kind
+    if candidate is not None:
+        cand_obj = candidate.build(None)
+        ok_cc, obj_bytes, cc_err = (cand_obj is not None), (cand_obj or b""), "candidate does not compile"
+    else:
+        ok_cc, obj_bytes, cc_err = compile_sysv_obj(lr.cpp_code)
     if not ok_cc:
         first_err = cc_err.splitlines()[0][:140] if cc_err else "compile_error"
         return VerifyOutcome(
@@ -1049,17 +1082,21 @@ def verify_single_function(
     # Build mocks using realistic heap base if sandbox available
     heap_base = int(sb.init_info["heap_base"], 16) if sb is not None else 0x10A000000
     tls_fs = int(sb.init_info["tls_fs"], 16) if sb is not None else 0x10C008000
+    closure = candidate.closure if candidate is not None else frozenset()
+    mock_targets = sorted((set(lr.extern_calls) | (candidate.extra_calls if candidate else set())) - closure - {va})
     mocks, mock_map, extra_vtbl_writes = build_sysv_mocks(
-        [t for t in lr.extern_calls if t != va],
-        seeds, heap_base, elf_bytes, _elf_va_to_off, lr.caller_arg_masks,
+        mock_targets, seeds, heap_base, elf_bytes, _elf_va_to_off, lr.caller_arg_masks,
     )
+    linked = candidate is not None
+    cand_sym = candidate.sym if candidate is not None else sym
 
-    rel_obj = parse_and_relocate_elf_obj(obj_bytes, mock_map=mock_map)
+    rel_obj = parse_and_relocate_elf_obj(obj_bytes, mock_map=mock_map, prefer_internal_svm_defs=linked)
     cand_bytes = rel_obj.func_bytes.get(sym, b"")
 
     # Fast Tier: Binary-vs-Binary Z3 SMT proof for eligible small acyclic pure leaves
     if (
-        not lr.extern_calls
+        candidate is None
+        and not lr.extern_calls
         and not lr.has_indirect_call
         and not lr.has_loop
         and not lr.has_switch
@@ -1088,12 +1125,18 @@ def verify_single_function(
             kill_rate=0.0, cases_run=0, reason="no_sandbox", lift_tier=lr.tier_tag,
         )
 
+    if cand_sym not in rel_obj.symbols:
+        return VerifyOutcome(
+            va=va, size=len(code), size_bucket=size_bucket, subsystem=subsystem,
+            lifted=True, compiled=True, verified=False, tier="unverified",
+            kill_rate=0.0, cases_run=0, reason=f"candidate defines no {cand_sym}", lift_tier=lr.tier_tag,
+        )
     sb.load_relocated_obj(rel_obj)
     cases = materialize_sysv_cases(
         va, seeds, heap_base, tls_fs, extra_vtbl_writes, n_cases=24,
         elf_bytes=elf_bytes, va_to_off_fn=_elf_va_to_off,
     )
-    cand_va = rel_obj.symbols[sym]
+    cand_va = rel_obj.symbols[cand_sym]
     orig_va = K_IMAGE_BASE + va
 
     passing_cases: list[tuple[dict[str, Any], list[MockCallSpec]]] = []
@@ -1185,6 +1228,17 @@ def verify_single_function(
         if fail_out is not None:
             return fail_out
 
+    if candidate is not None and candidate.more_cases and passing_cases:
+        sb.load_relocated_obj(rel_obj)
+        n_before = len(passing_cases)
+        extra = list(candidate.more_cases([pc for pc, _m in passing_cases]))
+        fail_out = _run_batch(extra)
+        if fail_out is not None:
+            return fail_out
+        if os.environ.get("SYSVMATCH_DEBUG_MUTANTS"):
+            print(f"[verify] 0x{va:08x} extra cases: {len(passing_cases) - n_before}/{len(extra)} passed",
+                  file=sys.stderr, flush=True)
+
     min_valid_cases = 8 if len(cases) >= 8 else max(1, len(cases))
     if len(passing_cases) < min_valid_cases:
         dom = fault_reasons[0] if fault_reasons else "orig_fault"
@@ -1200,19 +1254,27 @@ def verify_single_function(
             return 1.0
         killed = 0
         tested = 0
-        for _, m_cpp in mutants_list:
-            mok, m_obj, _ = compile_sysv_obj(m_cpp)
+        for m_name, m_cpp in mutants_list:
+            if candidate is not None:
+                built = candidate.build(m_cpp)
+                mok, m_obj = built is not None, built or b""
+                if not mok and not candidate.lifted:
+                    continue  # a hand-written mutant that does not compile tells nothing
+                if mok and not candidate.lifted and m_obj == obj_bytes:
+                    continue  # compiles to the same object: an equivalent mutant (trivial compiler equivalence)
+            else:
+                mok, m_obj, _ = compile_sysv_obj(m_cpp)
             if not mok:
                 killed += 1
                 tested += 1
                 continue
-            m_rel = parse_and_relocate_elf_obj(m_obj, mock_map=mock_map)
-            if sym not in m_rel.symbols:
+            m_rel = parse_and_relocate_elf_obj(m_obj, mock_map=mock_map, prefer_internal_svm_defs=linked)
+            if cand_sym not in m_rel.symbols:
                 killed += 1
                 tested += 1
                 continue
             sb.load_relocated_obj(m_rel)
-            m_va = m_rel.symbols[sym]
+            m_va = m_rel.symbols[cand_sym]
             tested += 1
             m_killed = False
             for p_case, p_mocks in passing_cases:
@@ -1228,19 +1290,27 @@ def verify_single_function(
                     break
             if m_killed:
                 killed += 1
+            elif os.environ.get("SYSVMATCH_DEBUG_MUTANTS"):
+                print(f"[verify] 0x{va:08x} mutant survived: {m_name}", file=sys.stderr, flush=True)
         return killed / max(1, tested)
 
     # Mutation gate (min_kill >= 0.85): Pass 1 -> Pass 2 (cov) -> Pass 3 (kill-boost cases)
     mock_arg_masks = {m.target_va - K_IMAGE_BASE: (m.int_arg_mask, m.xmm_arg_mask) for m in mocks if m.slot < K_VTBL_SLOT_START}
-    mutants = _generate_mutants(
-        lr.cpp_code,
-        ret_kind=lr.ret_kind,
-        executed_callees=executed_callees,
-        has_dirty_writes=has_dirty_writes,
-        mock_arg_masks=mock_arg_masks,
-    )
+    lifted_source = candidate is None or candidate.lifted
+    if lifted_source:
+        mutants = _generate_mutants(
+            candidate.source if candidate is not None else lr.cpp_code,
+            ret_kind=lr.ret_kind,
+            executed_callees=executed_callees,
+            has_dirty_writes=has_dirty_writes,
+            mock_arg_masks=mock_arg_masks,
+        )
+    else:
+        mutants = list(candidate.mutants()) if candidate.mutants else []
     kill_rate = _eval_mutants(mutants)
     _, _, num_blocks = _compute_line_blocks(lr.cpp_code.splitlines())
+    if not lifted_source:
+        num_blocks = 1  # block coverage instruments lifter output only
     if kill_rate < min_kill and num_blocks > 1:
         exec_blocks = _collect_executed_blocks(
             lr.cpp_code, sym, sb, passing_cases, mock_map, heap_base,
@@ -1263,6 +1333,7 @@ def verify_single_function(
             base_passing=(passing_cases[0] if passing_cases else None),
         )
         sb.load_relocated_obj(rel_obj)
+        cand_va = rel_obj.symbols[cand_sym]
         prev_passing_cnt = len(passing_cases)
         fail_out = _run_batch(boost_cases)
         if fail_out is not None:
@@ -1294,7 +1365,7 @@ def verify_single_function(
 
     return VerifyOutcome(
         va=va, size=len(code), size_bucket=size_bucket, subsystem=subsystem,
-        lifted=True, compiled=True, verified=True, tier="diff_sysv",
+        lifted=True, compiled=True, verified=True, tier=tier,
         kill_rate=kill_rate, cases_run=cases_run, reason="ok",
-        lift_tier=lr.tier_tag, cpp_code=lr.cpp_code,
+        lift_tier=lr.tier_tag, cpp_code=candidate.source if candidate is not None else lr.cpp_code,
     )

@@ -5,7 +5,8 @@ organised as separate stages with a manifest between them (roadmap 3.6), so each
 and unchanged objects are not rebuilt:
 
   collect     admitted override bodies (sysvmatch.overrides), then the shard stages (and, with ``complete``,
-              ``complete_unverified*`` and ``complete_overrides``), then ``pic_dups``
+              ``complete_unverified*`` and ``complete_overrides``), then ``pic_dups``; absorbed functions of
+              admitted rewrite groups are excluded, and the build fails if anything outside a group reaches one
   parse       every ``svm_va_X`` definition; the first one of a VA wins
   transform   per file: drop definitions an earlier file already supplied, widen call sites to each callee's
               stack arity (complete), turn function-address constants into native pointers (guest code is
@@ -88,11 +89,16 @@ class FuseResult:
 
 
 # ---- stage: collect ------------------------------------------------------------------------------------------
-def stage_collect(complete: bool, allow_unproven_groups: bool = False) -> tuple[list[Path], dict]:
+def stage_collect(complete: bool, allow_unproven_groups: bool = False) -> tuple[list[Path], "_overrides.Admission"]:
+    """Files in priority order, and the override admission. Fails when a rewrite group is not closed."""
+    from sysvmatch.indexer import relative_relocs
+
     shards, pics = collect_shards(include_complete=complete)
-    adm = _overrides.admit(_overrides.load_manifest(shards_root()), _overrides.load_ledger(_T.db_path()),
-                           complete=complete, allow_unproven_groups=allow_unproven_groups)
-    return adm.files + shards + pics, adm.report()
+    adm = _overrides.admit_from_disk(shards_root(), _T.db_path(), complete=complete,
+                                     allow_unproven_groups=allow_unproven_groups)
+    files = adm.files + shards + pics
+    _overrides.enforce_closed_groups(adm, files, relative_relocs(_T.get_target()))
+    return files, adm
 
 
 # ---- stage: parse --------------------------------------------------------------------------------------------
@@ -259,10 +265,15 @@ def fuse(complete: bool = False, coverage: bool = False, excluded: frozenset[int
     manifest_path = out_dir / MANIFEST_NAME
     prev = json.loads(manifest_path.read_text("utf-8")) if manifest_path.exists() else {}
 
-    files, override_report = stage_collect(complete, allow_unproven_groups)
+    files, adm = stage_collect(complete, allow_unproven_groups)
     if not files:
         raise RuntimeError("no shards to fuse")
+    excluded = frozenset(excluded) | adm.absorbed  # absorbed functions leave the corpus
+    override_report = adm.report()
     texts = {f: f.read_text("utf-8", errors="replace") for f in files}
+    protos = _overrides.manifest_protos(adm.admitted)
+    for f in adm.files:  # SVM_REWRITE lines become explicit definitions the parsers can see
+        texts[f] = _overrides.expand_rewrites(texts[f], protos)
     defined, drop = stage_parse(files, texts, excluded)
 
     import sqlite3

@@ -193,3 +193,64 @@ def test_superseded_bodies_are_stripped_without_deobfuscation(tmp_path):
     assert out[1] == tmp_path / "build" / "decomp_stripped" / "stage" / "shard_0000.cpp"
     txt = out[1].read_text()
     assert "svm_va_00002000" not in txt and "svm_va_00005000" in txt
+
+
+def test_group_manifest_validation(work):
+    from sysvmatch.overrides import load_groups, load_manifest
+
+    root, _db, _b = work
+    d = root / "shards" / "overrides"
+    (d / "g.cpp").write_text(_body(0x2000) + _body(0x3000), encoding="utf-8")
+    bodies = [{"va": "0x2000", "kind": "rewrite", "group": "g", "file": "g.cpp"},
+              {"va": "0x3000", "kind": "rewrite", "group": "h", "file": "g.cpp"}]
+    mp = d / "overrides.json"
+
+    def write(groups):
+        mp.write_text(json.dumps({"version": 1, "bodies": bodies, "groups": groups}))
+        return load_groups(root / "shards", load_manifest(root / "shards"))
+
+    g = write({"g": {"absorbed": ["0x1000"]}})
+    assert g["g"].boundary == {0x2000} and g["g"].absorbed == {0x1000} and g["g"].members == {0x1000, 0x2000}
+    assert g["h"].absorbed == frozenset()
+    for groups, msg in (
+        ({"nope": {"absorbed": ["0x1000"]}}, "has no rewrite bodies"),
+        ({"g": {"absorbed": ["0x3000"]}}, "also has an override body"),
+        ({"g": {"absorbed": ["0x1000"]}, "h": {"absorbed": ["0x1000"]}}, "absorbed into both"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            write(groups)
+
+
+def test_group_closure_check():
+    from sysvmatch.overrides import RewriteGroup, check_group
+
+    grp = RewriteGroup("cam", frozenset({0x2000}), frozenset({0x1000}), (Path("cam.cpp"),))
+    inside = _body(0x2000, " __svm_va_00001000(rdi);")
+    caller = _body(0x4000, " __svm_va_00001000(rdi);")
+    taker = _body(0x5000, " (void)svm::va(0x1000ULL);")
+    clean = _body(0x6000, " __svm_va_00002000(rdi);")
+    assert check_group(grp, {Path("cam.cpp"): inside, Path("s.cpp"): clean}, frozenset({0x1000, 0x2000})) == []
+    probs = check_group(grp, {Path("cam.cpp"): inside, Path("s.cpp"): caller + taker + clean},
+                        frozenset({0x1000, 0x2000}), data_relocs=[(0x9000, 0x1000), (0x9008, 0x2000)])
+    assert probs == sorted([
+        "0x00004000 (s.cpp) calls 0x00001000, absorbed into 'cam'",
+        "0x00005000 (s.cpp) takes the address of 0x00001000, absorbed into 'cam'",
+        "data at 0x00009000 points at 0x00001000, absorbed into 'cam'",
+    ])
+    # A caller that is itself superseded (another override replaces it) no longer counts.
+    assert check_group(grp, {Path("s.cpp"): caller}, frozenset({0x1000, 0x2000, 0x4000})) == []
+
+
+def test_rewrite_adapters_are_expanded_for_the_builders():
+    from sysvmatch.overrides import defined_vas, expand_rewrites, lifted_return_type
+
+    src = "int f(int);\nSVM_REWRITE(00002000, f)\n  SVM_REWRITE_N(00003000, ns::g, 6);\n// SVM_REWRITE(00004000, h)\n"
+    assert defined_vas(src) == {0x2000, 0x3000}
+    out = expand_rewrites(src, {0x3000: "float(const V*)"})
+    assert ('extern "C" SVM_SYSV_ABI uint64_t svm_va_00002000(uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx, '
+            'uint64_t r8, uint64_t r9, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3, __m128 x0') in out
+    assert "SVM_RW_FORWARD(f, 4, uint64_t) }" in out
+    assert "uint64_t s5, __m128 x0" in out and "SVM_RW_FORWARD(ns::g, 6, __m128) }" in out
+    assert "// SVM_REWRITE(00004000, h)" in out
+    assert [lifted_return_type(p) for p in ("void(X*)", "double(int)", "svm::Ret128(int)", "")] == [
+        "uint64_t", "__m128", "svm::Ret128", "uint64_t"]

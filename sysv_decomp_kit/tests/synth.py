@@ -227,3 +227,71 @@ API uint64_t trap_if(uint64_t x) {
 
 API uint64_t poke(uint64_t addr) { *(volatile uint64_t*)addr = 1; return 0; }
 """
+
+
+# A small "class" for the rewrite tests: an initializer, two methods and a helper only one method calls.
+CLASS_C = r"""
+#include <stdint.h>
+#define API __attribute__((noinline, visibility("default")))
+
+typedef struct { int32_t count; int32_t cap; int64_t total; int64_t* items; } Bag;
+
+__attribute__((noinline, visibility("hidden"))) int64_t bag_clamp(int64_t v) {
+    return v < -1000 ? -1000 : (v > 1000 ? 1000 : v);
+}
+
+API void bag_init(Bag* b, int64_t* storage, int32_t cap) {
+    b->count = 0; b->cap = cap; b->total = 0; b->items = storage;
+}
+
+API int32_t bag_push(Bag* b, int64_t v) {
+    if (b->count >= b->cap) return 0;
+    v = bag_clamp(v);
+    b->items[b->count++] = v;
+    b->total += v;
+    return 1;
+}
+
+API int64_t bag_mean(const Bag* b) { return b->count ? b->total / b->count : 0; }
+
+API int64_t unrelated(int64_t a, int64_t b) { return a * 3 - b; }
+"""
+
+# The same class rewritten as natural C++ behind SVM_REWRITE adapters. {init}, {push}, {mean}: 8-digit hex VAs.
+BAG_REWRITE = r"""#include "svm_rewrite.hpp"
+
+namespace {
+
+struct Bag {
+    int32_t count;
+    int32_t cap;
+    int64_t total;
+    int64_t* items;
+};
+
+int64_t clamp(int64_t v) { return v < -1000 ? -1000 : (v > 1000 ? 1000 : v); }
+
+void bag_init(Bag* b, int64_t* storage, int32_t cap) {
+    b->count = 0;
+    b->cap = cap;
+    b->total = 0;
+    b->items = storage;
+}
+
+int32_t bag_push(Bag* b, int64_t v) {
+    if (b->count >= b->cap) return 0;
+    const int64_t c = clamp(v);
+    b->items[b->count] = c;
+    b->count = b->count + 1;
+    b->total = b->total + c;
+    return 1;
+}
+
+int64_t bag_mean(const Bag* b) { return b->count != 0 ? b->total / b->count : 0; }
+
+}  // namespace
+
+SVM_REWRITE({init}, bag_init)
+SVM_REWRITE({push}, bag_push)
+SVM_REWRITE({mean}, bag_mean)
+"""

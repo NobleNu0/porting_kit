@@ -133,13 +133,30 @@ matrix.
 ```json
 {"version": 1,
  "bodies": [{"va": "0x00001190", "kind": "relift", "file": "relift_0001.cpp"},
-            {"va": "0x000012e0", "kind": "rewrite", "group": "camera", "file": "camera.cpp"}]}
+            {"va": "0x000012e0", "kind": "rewrite", "group": "camera", "file": "camera.cpp",
+             "proto": "float(const Camera*, int32_t)"}],
+ "groups": {"camera": {"absorbed": ["0x00001300"]}}}
 ```
 
 `kind` is `relift` (a lifted body made after a lifter fix) or `rewrite` (hand-written C++ behind the same entry
-point). Each `file` is relative to `shards/overrides/` and must define `svm_va_<va>`; several entries may share a
-file. Only rewrites take a `group`. Admitted bodies come before every shard stage, and the bodies they replace are
-removed from the other shards.
+point). Each `file` is relative to `shards/overrides/` and must define `svm_va_<va>`, either explicitly or with an
+`SVM_REWRITE(<8 hex digits>, fn)` / `SVM_REWRITE_N(<va>, fn, <4..8 stack slots>)` line on its own; several entries
+may share a file. Only rewrites take a `group`. Admitted bodies come before every shard stage, and the bodies they
+replace are removed from the other shards.
+
+`proto` is the natural signature behind the adapter. The builders use its return type when they write
+`SVM_REWRITE` lines out as explicit definitions, and a mismatch with `fn`'s signature is a compile error. Parity
+compares the return at that width (`int32_t` compares `eax`, `void` compares nothing). Without it, the lifted
+signature returns `uint64_t` and parity compares all of `rax`.
+
+A group's bodies are its boundary: they keep their addresses. `groups.<name>.absorbed` lists functions the rewrite
+replaces without keeping them callable. They leave the corpus. The manifest is rejected when:
+- a group has no bodies;
+- an absorbed VA also has a body;
+- a VA is absorbed into two groups.
+
+The build fails with `GroupNotClosed`, naming each referrer, when a body it ships (outside the group and not
+itself replaced) calls an absorbed function or takes its address, or a RELATIVE data relocation points at one.
 
 | Build | Admitted |
 |---|---|
@@ -148,7 +165,8 @@ removed from the other shards.
 
 A body is proven when the ledger has a passing row for its VA with a matching `src_sha256`, verified evidence, and
 the matching `body_kind` (`rewritten` for rewrites, `lifted` or `deobfuscated` for re-lifts) and `rewrite_group`.
-The build writes `reports/overrides.json` with what was admitted, admitted without proof, and rejected (and why).
+The build writes `reports/overrides.json` with what was admitted, admitted without proof, rejected (and why), and
+each admitted group's boundary and absorbed VAs.
 `shards/complete_overrides/` remains a `--complete`-only shorthand for unlisted re-lifts.
 
 ## Lift faults

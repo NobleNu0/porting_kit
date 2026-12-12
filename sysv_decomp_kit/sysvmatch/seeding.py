@@ -9,7 +9,6 @@ import sqlite3
 import struct
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs, CsInsn

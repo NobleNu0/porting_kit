@@ -26,6 +26,7 @@ that runs the recompiled corpus with **no original machine code mapped**.
 | Fuse | `build_corpus`, `overrides` | Dispatch table, direct-callee fusion, patch-safety/ABI gating, PLT + hook dispatch slots, bridges, COFF DLL or static lib (ThinLTO optional). Re-lifts and rewrites listed in `shards/overrides/overrides.json` replace stale bodies (hybrid builds admit only proven ones). `--complete` builds the standalone corpus and widens call sites to each callee's stack arity. Lifted code names its faults (`SVM_LIFT_FAULT`). |
 | Standalone | `extract_guest_data`, `guest_bundle`, `runtime/include/svm_standalone_image.hpp` | Data-only bundle + header-only loader that maps it with zero executable guest pages, and a fault reporter for Linux and Windows. Version 1 (`extract_guest_data`) is PS4-shaped; version 2 (`guest_bundle`) takes any SysV ELF: data regions, RELATIVE relocations, imports by name, init/fini arrays. |
 | Fuse (Linux) | `fuse`, `runtime/include/svm_standalone_linux.hpp` | The corpus as native ELF objects for the machine it runs on, in stages with a manifest (unchanged objects are not rebuilt): dispatch table, native code pointers, PLT trampolines through the GOT, named stubs for missing functions, `--defsym` direct calls. The header maps a version 2 bundle and runs it. |
+| Rewrite | `overrides`, `runtime/include/svm_rewrite.hpp`, `parity`, `link_verify`, `mutate` | Hand-written C++ with natural signatures replaces one function or a group (boundary functions keep their address; absorbed helpers leave the corpus, and the build fails if anything outside still reaches one). `SVM_REWRITE(VA, fn)` generates the lifted-signature adapter. `parity` checks each boundary function against the original bytes, with source mutants for the gate, and commits `evidence=parity`. `link_verify` runs a lifted body with its lifted callees (`diff_sysv_linked`). |
 | Observe | `coverage`, `symbolize` | `build_corpus --coverage` records which guest functions a run executed; `coverage merge` combines runs and `batch_runner`/`lift_complete --coverage` work on executed functions first. `symbolize` maps fault logs to guest functions, shards and ledger entries. |
 
 Verification tiers and gates follow [decomp_kit/docs/METHODOLOGY.md](../decomp_kit/docs/METHODOLOGY.md);
@@ -68,6 +69,18 @@ clang++ main.cpp $WORK/build_host/obj/*.o @$WORK/build_host/link_args.rsp -ldl -
 and runs the initializers; `svm_lookup_func(va)` returns a guest function's native body. The fusion test
 (`tests/test_fuse_standalone.py`) is a complete example.
 
+Rewrite a function or a class. Write natural C++ under `$WORK/shards/overrides/` with an
+`SVM_REWRITE(<va>, fn)` line per boundary function, list the bodies (and any absorbed helpers) in
+`overrides.json`, then prove and build:
+
+```bash
+python3 -m sysvmatch.parity --group camera --commit             # each boundary function vs the original
+python3 -m sysvmatch.fuse                                        # hybrid: admits the group once all of it is proven
+python3 -m sysvmatch.link_verify --va 0x1234                     # a lifted caller with its lifted callees
+```
+
+`tests/test_rewrite_parity.py` rewrites a small class end to end.
+
 Diagnose and track:
 
 ```bash
@@ -90,6 +103,7 @@ maps x86 intrinsics through [SIMDe](https://github.com/simd-everywhere/simde), M
 | `SYSVMATCH_WIN_CLANGXX`, `SYSVMATCH_WIN_LLVM_LIB` | Windows toolchain for `build_corpus`. |
 | `SIMDE_INCLUDE` | Directory containing `simde/` for ARM64 builds. |
 | `CXX` | Compiler for the sandbox server (default `clang++`). |
+| `SYSVMATCH_DEBUG_MUTANTS` | Print each mutant that survives the mutation gate, and how many extra parity cases ran. |
 
 ## Identifiers
 

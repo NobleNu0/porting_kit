@@ -6,7 +6,6 @@ import sqlite3
 import time
 from bisect import bisect_right
 from collections import Counter
-from pathlib import Path
 
 from capstone.x86 import X86_OP_IMM
 

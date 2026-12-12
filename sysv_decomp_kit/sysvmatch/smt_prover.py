@@ -1,10 +1,8 @@
 """Binary-vs-binary Z3 SMT equivalence prover for acyclic SysV-AMD64 functions."""
 from __future__ import annotations
 
-import struct
 import time
 from dataclasses import dataclass
-from typing import Any
 
 import z3
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs, CsInsn

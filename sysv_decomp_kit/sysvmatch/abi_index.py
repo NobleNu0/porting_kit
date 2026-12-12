@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from capstone import CS_ARCH_X86, CS_MODE_64, Cs, CsInsn
+from capstone import CsInsn
 from capstone.x86 import (
     X86_OP_IMM,
     X86_OP_MEM,

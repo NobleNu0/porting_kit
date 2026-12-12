@@ -105,6 +105,17 @@ rest become private helpers of the new code (*absorbed*).
 - Absorbed functions leave the dispatch table. A call to one from stale code resolves to
   `svm_missing_guest_fn` and names the VA.
 
+**Status: done** (`sysvmatch.overrides`: `load_groups`, `check_group`, `enforce_closed_groups`). The manifest's
+`groups` section lists absorbed VAs. The boundary is the group's bodies, each with an optional `proto`. Both
+`build_corpus` and `fuse` raise `GroupNotClosed` and name the VA and its referrer when either of these still
+reaches an absorbed function:
+- a body the build ships (a call, a `svm_fp_` pointer or a `svm::va()` constant);
+- a RELATIVE data relocation.
+
+The planned check of direct calls in the index was dropped. A shipped caller already shows up in the text scan.
+A caller that is not shipped either runs original code, which still reaches the original helper, or is a fault
+stub. Absorbed functions are left out of the corpus, so they are neither in the dispatch table nor stubbed.
+
 ### 1.4 ABI adapters (M)
 
 Hand-written code should have natural signatures, not six integer registers, N stack slots and eight
@@ -116,6 +127,19 @@ vector registers.
 - The adapter is generated code, so it is covered once by a unit test per kind, not per function.
 - Return kinds must agree with section 3.2 so adapters and lifted callers see the same thing.
 
+**Status: done** (`runtime/include/svm_rewrite.hpp`). The kinds come from the C++ signature instead of a list
+in the macro: `SVM_REWRITE(VA, fn)` (or `SVM_REWRITE_N(VA, fn, nstk)` for more stack slots) classifies each
+parameter as SysV does and converts it at its declared width:
+- integers, enums, bools and pointers come from the next GPR or stack slot;
+- references are pointers;
+- `float`, `double` and `__m128` come from the next XMM register.
+
+The return is `uint64_t`, `__m128`, `svm::Ret128` or `svm::RetXmm2`. An unsupported signature is a compile
+error. The builders write each `SVM_REWRITE` line out as an explicit definition, so their line-based passes see
+an ordinary function. The manifest's `proto` gives the return kind, and a `static_assert` fails when it
+disagrees with the signature. `tests/test_rewrite_adapters.py` calls one adapter per kind the way lifted code
+does, in both forms.
+
 ### 1.5 Linked verification in the kit (M)
 
 Group parity needs the lifted reference to run with its real callees, not mocks. The SysV README
@@ -124,6 +148,11 @@ used to mention a `diff_sysv_linked` tier, but the kit has no linked verifier ye
 - Add `sysvmatch.link_verify`: link a function's lifted body with all of its verified transitive callees
   and run the differential check with those callees unmocked.
 - This is also what catches seam bugs such as the stack-arity mismatch before a boot does.
+
+**Status: done** (`sysvmatch.link_verify`, tier `diff_sysv_linked`). The candidate object holds the lifted root
+and the lifted bodies of its transitive callees, combined with `ld -r`. By default these are the callees the
+ledger has verified; `--all-callees` takes every callee. Calls that leave the closure are mocked on both sides.
+The mutation gate uses mutants of the root. The hook is `verify.Candidate`, which parity reuses.
 
 ### 1.6 Parity harness (L)
 
@@ -138,6 +167,23 @@ used to mention a `diff_sysv_linked` tier, but the kit has no linked verifier ye
   recorded with the evidence.
 - **Mutation gate.** The existing gate (`min_kill >= 0.85`) runs against the parity cases with mutants of
   the rewritten source, so a parity suite that cannot tell a broken rewrite from a good one is rejected.
+
+**Status: done for the `original` reference** (`sysvmatch.parity`, `sysvmatch.mutate`). Each boundary function
+runs against the original bytes:
+- the other group members run unmocked;
+- calls leaving the group are mocked and compared;
+- the return is compared at the width `proto` declares, so a rewrite returning `int32_t` is not held to the
+  original's upper `rax` bits.
+
+Mutants (operator swaps, literal +1, statement deletion) cover the adapter's function and the helpers it calls.
+Mutants that do not compile, and mutants that compile to the same object, are dropped. Before the gate, cases
+are cloned with each integer argument set to each literal ±1 in scope, which is what separates `<` from `<=`.
+`--commit` writes `body_kind=rewritten, evidence=parity, reference=original` and the group, but only when the
+whole group passes.
+
+The `lifted` reference mode is not built: the original reference covers the synthetic exit criteria, and
+`link_verify` is there when one is needed. Per-group exclusions are not needed yet either: stack scratch below
+the frame is already outside the compared write set.
 
 ### 1.7 Recorded inputs (L)
 
@@ -158,6 +204,9 @@ Synthesized seeds reach leaf logic well and object-heavy logic badly. Recorded i
   C++ in the test suite. Parity passes, a seeded bug fails parity, and the mutation gate holds.
 - The helper is absorbed; giving it an outside caller makes the build fail with the VA named.
 - Hybrid and `--complete` builds of the synthetic corpus both link the rewritten body.
+
+**Met** by `tests/test_rewrite_parity.py`: a `Bag` class, its natural C++ rewrite and an absorbed `clamp`, with
+both build modes going through `sysvmatch.fuse`. 1.7 is still open.
 
 ---
 
