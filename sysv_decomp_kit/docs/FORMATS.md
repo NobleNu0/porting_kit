@@ -137,6 +137,14 @@ The per-function outcome (`status`, `evidence`, `quarantined`, `applied` passes)
 `deobfuscation.functions`. `build_corpus` adds `deobf_verify`, `deobf_pass`, `deobf_fail`, `deobf_unproven`,
 `deobf_quarantined` and `deobf_not_shipped` to its corpus report.
 
+## Callee summaries (`callee_summaries.json`)
+
+Written by `build_corpus --deobfuscate` to its build directory before the shards are de-obfuscated (`fuse`
+computes the same thing in memory). One key per lifted function, `"0x<va>"`, whose value is the sorted list of
+the lifted parameters it may read: `rdi`..`r9`, `a_stk<k>`, `a_xmm<k>` (`deobfuscate.callee_summaries`, a least
+fixpoint over the call graph). `param_recovery` passes a zero for every other argument at direct calls to that
+function. Functions with a runtime hook are left out, so their calls keep every argument.
+
 ## Recovered symbols (`recovered_symbols.json`)
 
 Written by `sysvmatch.recover_symbols` (the target's `recovered_symbols` path, else `<work_dir>/recovered_symbols.json`)

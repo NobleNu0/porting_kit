@@ -9,7 +9,7 @@ import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 from sysvmatch import target as _T
 from sysvmatch.elf_obj import compile_sysv_obj, ensure_runtime_pch, parse_and_relocate_elf_obj
@@ -65,6 +65,9 @@ PASSES: tuple[Pass, ...] = (
     Pass("condition_fusion", 2, ("fused_conditions",), "a cmp/test flag block feeding one `if (fl_..)` -> one condition"),
     Pass("do_while_loops", 2, ("structured_loops",), "`L: B if (c) goto L;` -> do-while"),
     Pass("cast_cleanup", 2, (), "redundant casts, offset formatting, double parentheses"),
+    Pass("param_recovery", 1, ("call_args_zeroed",), "zeros for the arguments a direct callee never reads (callee summaries)"),
+    Pass("stack_slots", 1, ("stack_slots_promoted",), "simulated stack slots -> named locals when no stack address escapes"),
+    Pass("dead_stores", 1, ("dead_stores_removed",), "assignments to locals no path reads (pure right-hand side)"),
     Pass("stack_frame_elision", 2, ("stack_frames_elided",), "the simulated stack frame when nothing reads it"),
     Pass("unused_locals", 2, ("unused_locals_pruned",), "unused flag, YMM and callee-saved register locals"),
     Pass("musttail", 2, ("musttail_annotated",), "SVM_MUSTTAIL on signature-matching indirect tail calls; callee name comments"),
@@ -87,11 +90,13 @@ def deobfuscate_function_cpp(
     disabled: frozenset[str] = frozenset(),
     applied: list[str] | None = None,
     fuse_vas: dict[int, str] | None = None,
+    summaries: dict[int, frozenset[str]] | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Apply the passes (sysvmatch.ir_passes, on the statement-level IR) to one lifted C++20 function.
 
     `disabled`: pass names (PASSES) to skip. `applied`: if given, receives the names of passes that changed the text.
-    `fuse_vas`: callee VA -> definition name, for direct_callee_fusion."""
+    `fuse_vas`: callee VA -> definition name, for direct_callee_fusion. `summaries`: callee VA -> the parameters
+    it reads (`callee_summaries`), for param_recovery."""
     from sysvmatch import ir, ir_passes
 
     stats = {k: 0 for k in _FUNC_STATS}
@@ -99,7 +104,7 @@ def deobfuscate_function_cpp(
     f = ir.parse_function(cpp)
     if va is None:
         va = f.va
-    ctx = ir_passes.Ctx(stats, va, sym_map, struct_layouts, dict(fuse_vas or {}))
+    ctx = ir_passes.Ctx(stats, va, sym_map, struct_layouts, dict(fuse_vas or {}), dict(summaries or {}))
     text = ir.print_function(f)
     for name in ir_passes.PIPELINE:
         if name in disabled:
@@ -129,7 +134,9 @@ def _is_real_definition(lines: list[str], start: int) -> bool:
 _FUNC_STATS = (
     "dead_flags_removed", "unused_locals_pruned", "fallthrough_gotos_removed", "dead_labels_removed", "structured_ifs",
     "structured_if_else", "structured_loops", "fused_conditions", "stack_frames_elided", "musttail_annotated",
-    "folded_identities", "direct_callees_fused", "lines_before", "lines_after",
+    "folded_identities", "direct_callees_fused", "stack_slots_promoted", "dead_stores_removed", "call_args_zeroed",
+    "lines_before",
+    "lines_after",
 )
 _DIV8_ASM = (
     ('__asm__("divb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");', "_ax = svm::udiv8(_ax, _dv);"),
@@ -163,6 +170,43 @@ def shard_function_spans(lines: list[str]) -> list[tuple[int, int, int]]:
     return spans
 
 
+def callee_summaries(shard_texts: Iterable[str], only: Iterable[int] | None = None) -> dict[int, frozenset[str]]:
+    """The parameters each lifted function in the shards may read (sysvmatch.ir_passes.used_params), to a
+    fixpoint over the call graph: a call reads only the arguments its callee reads. Starting from nothing read,
+    the result is the least solution, so a parameter that is only passed around a cycle is unread.
+
+    `only`: VAs to summarize (default: every definition); calls to the rest keep all their arguments. Leave out
+    functions whose body can be replaced at run time (hooks), since a replacement may read more."""
+    from sysvmatch import ir, ir_passes
+
+    funcs: dict[int, str] = {}
+    for text in shard_texts:
+        lines = text.splitlines()
+        for va, si, ej in shard_function_spans(lines):
+            funcs[va] = "\n".join(lines[si : ej + 1]) + "\n"
+    if only is not None:
+        keep = set(only)
+        funcs = {va: t for va, t in funcs.items() if va in keep}
+    callers: dict[int, set[int]] = {}
+    for va, text in funcs.items():
+        for m in ir_passes._DIRECT_CALL_RE.finditer(text.split("{", 1)[-1]):
+            callers.setdefault(int(m.group(1), 16), set()).add(va)
+    summ: dict[int, frozenset[str]] = {va: frozenset() for va in funcs}
+    work = sorted(funcs)
+    queued = set(work)
+    while work:
+        va = work.pop()
+        queued.discard(va)
+        new = summ[va] | ir_passes.used_params(ir.parse_function(funcs[va]), summ)
+        if new != summ[va]:
+            summ[va] = new
+            for c in callers.get(va, ()):
+                if c not in queued:
+                    queued.add(c)
+                    work.append(c)
+    return summ
+
+
 def deobfuscate_shard_cpp(
     shard_text: str,
     sym_map: dict[int, dict[str, Any]] | None = None,
@@ -170,11 +214,15 @@ def deobfuscate_shard_cpp(
     direct_callee_map: dict[int, tuple[str, str, int]] | None = None,
     disabled_by_va: dict[int, frozenset[str]] | None = None,
     applied_by_va: dict[int, list[str]] | None = None,
+    summaries: dict[int, frozenset[str]] | None = None,
+    memo: dict | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Apply the passes to every function in a multi-function shard .cpp file.
 
     `disabled_by_va`: passes to skip per function (ALL_PASSES leaves a function exactly as lifted).
-    `applied_by_va`: if given, receives each function's passes that changed its text."""
+    `applied_by_va`: if given, receives each function's passes that changed its text.
+    `memo`: a dict reused across calls with the same other arguments (the gate's trials), so a function whose
+    text and disabled passes are unchanged is not processed again."""
     disabled_by_va = disabled_by_va or {}
     agg = {k: 0 for k in _FUNC_STATS}
     agg["functions_processed"] = 0
@@ -225,8 +273,16 @@ def deobfuscate_shard_cpp(
             dis = disabled_by_va.get(fva, frozenset())
             fn_src = "\n".join(lines[i : j + 1]) + "\n"
             app: list[str] = []
-            deob_fn, st = deobfuscate_function_cpp(fn_src, va=fva, sym_map=sym_map, struct_layouts=struct_layouts,
-                                                   disabled=dis, applied=app, fuse_vas=fuse_vas)
+            key = (fn_src, fva, frozenset(dis))
+            if memo is not None and key in memo:
+                deob_fn, st, app0 = memo[key]
+                app = list(app0)
+            else:
+                deob_fn, st = deobfuscate_function_cpp(fn_src, va=fva, sym_map=sym_map, struct_layouts=struct_layouts,
+                                                       disabled=dis, applied=app, fuse_vas=fuse_vas,
+                                                       summaries=summaries)
+                if memo is not None:
+                    memo[key] = (deob_fn, st, tuple(app))
             if applied_by_va is not None:
                 applied_by_va[fva] = app
             out_lines.extend(deob_fn.splitlines())

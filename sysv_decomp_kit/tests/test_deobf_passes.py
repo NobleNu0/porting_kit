@@ -13,8 +13,13 @@ HDR = ('extern "C" SVM_SYSV_ABI uint64_t svm_va_00001000(\n'
        '    __m128 a_xmm4, __m128 a_xmm5, __m128 a_xmm6, __m128 a_xmm7) {\n')
 
 
-def fn(body: str) -> str:
-    return HDR + body + "}\n"
+def fn(body: str, va: int = 0x1000) -> str:
+    return HDR.replace("svm_va_00001000", f"svm_va_{va:08x}") + body + "}\n"
+
+
+def call(va: int, args: str = "rdi, rsi, rdx, rcx, r8, r9, a_stk0, a_stk1, a_stk2, a_stk3") -> str:
+    return (f"__svm_va_{va:08x}({args}, ymm[0].lo.ps(), ymm[1].lo.ps(), ymm[2].lo.ps(), ymm[3].lo.ps(), "
+            "ymm[4].lo.ps(), ymm[5].lo.ps(), ymm[6].lo.ps(), ymm[7].lo.ps())")
 
 
 # The lifter's prologue, as emitted for a leaf (sysvmatch.lifter).
@@ -61,6 +66,7 @@ TAIL = ("    return reinterpret_cast<uint64_t(SVM_SYSV_ABI *)(" + ARGS18 + ")>(s
         "ymm[3].lo.ps(), ymm[4].lo.ps(), ymm[5].lo.ps(), ymm[6].lo.ps(), ymm[7].lo.ps());\n")
 
 SYMS = {0x1000: {"symbol": "Bag::push", "role": "method", "source": "rtti", "class_name": "Bag"}}
+SUMMARIES = {0x2000: frozenset({"rdi", "a_xmm1"})}
 
 # pass -> (body it must change, a check on the result, body it must leave alone[, sym_map])
 CASES = {
@@ -137,6 +143,30 @@ CASES = {
         fn("    return rdi;\n"),
         {0x2000: SYMS[0x1000]},
     ),
+    "param_recovery": (
+        fn(f"    rax = {call(0x2000)};\n    return rax;\n"),
+        lambda out: "__svm_va_00002000(rdi, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, __m128{}, ymm[1].lo.ps(), "
+        "__m128{}, __m128{}, __m128{}, __m128{}, __m128{}, __m128{});" in out,
+        fn(f"    rax = {call(0x3000)};\n    return rax;\n"),
+    ),
+    "stack_slots": (
+        fn(PROLOGUE + "    { uint64_t _pv = rbx; rsp -= 8ULL; svm::wr<uint64_t>(rsp, _pv); }\n    rbx = rdi;\n"
+           "    rax = svm::rd<uint64_t>(rsp + 16ULL);\n    rbx = svm::rd<uint64_t>(rsp);\n    rsp += 8ULL;\n    rsp += 8ULL;\n"
+           "    return rax + rbx;\n"),
+        lambda out: "uint64_t var_8 = 0, arg_0 = a_stk0;" in out and "var_8 = rbx;" in out and "rax = arg_0;" in out
+        and "rbx = var_8;" in out and "rsp +" not in out.split("// simulated", 1)[1],
+        fn(PROLOGUE + "    { uint64_t _pv = rbx; rsp -= 8ULL; svm::wr<uint64_t>(rsp, _pv); }\n    rdi = rsp;\n"
+           "    rax = svm::rd<uint64_t>(rsp + 16ULL);\n    rbx = svm::rd<uint64_t>(rsp);\n    rsp += 8ULL;\n    rsp += 8ULL;\n"
+           "    return rax + rbx + svm::rd<uint64_t>(rdi);\n"),
+    ),
+    "dead_stores": (
+        fn("    rcx = rdi + 1ULL;\n    rdx = rcx;\n    rcx = rsi;\n    ymm[3] = svm::Ymm{};\n"
+           "    for (int _zi = 1; _zi < 16; ++_zi) ymm[_zi] = svm::Ymm{};\n    return rcx;\n"),
+        lambda out: "rdi + 1ULL" not in out and "rdx = rcx;" not in out and "Ymm" not in out
+        and "(void)rdi; (void)rdx;" in out,  # parameters it no longer mentions stay referenced
+        fn("    rcx = rdi + 1ULL;\n    ymm[3].lo = svm::Xmm::from_ps(a_xmm0);\n    rax = rcx + ymm[3].lo.u64();\n"
+           "    return rax;\n"),
+    ),
     "div8_helpers": (
         fn('    { uint16_t _ax = rax; uint8_t _dv = rcx;\n      __asm__("divb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");\n      rax = _ax; }\n    return rax;\n'),
         lambda out: "_ax = svm::udiv8(_ax, _dv);" in out and "__asm__" not in out,
@@ -156,7 +186,7 @@ def _only(name: str, text: str, sym_map=None):
     from sysvmatch.deobfuscate import ALL_PASSES, deobfuscate_shard_cpp
 
     applied: dict[int, list[str]] = {}
-    out, _st = deobfuscate_shard_cpp(text, sym_map=sym_map, direct_callee_map=FUSION_MAP,
+    out, _st = deobfuscate_shard_cpp(text, sym_map=sym_map, direct_callee_map=FUSION_MAP, summaries=SUMMARIES,
                                      disabled_by_va={0x1000: ALL_PASSES - {name}, 0x1100: ALL_PASSES - {name}},
                                      applied_by_va=applied)
     return out, applied
@@ -193,6 +223,26 @@ def test_direct_callee_fusion_per_function():
     assert 'extern "C" SVM_SYSV_ABI uint64_t __svm_va_00002000(uint64_t);' in out2
     assert "return __svm_va_00002000(rdi) + 2ULL;" in out2 and "return svm_va_00002000(rdi) + 1ULL;" in out2
     assert st["direct_callees_fused"] == 2  # the declaration and the one call
+
+
+def test_callee_summaries_reach_a_fixpoint():
+    """A callee that reads rdi; a caller that only passes arguments on; two functions that hand rsi to each other
+    and never read it; a function that reads its first stack argument."""
+    from sysvmatch.deobfuscate import callee_summaries
+
+    ret = "    rsp += 8ULL;\n    return rax;\n"
+    shard = "".join([
+        fn(PROLOGUE + "    rax = rdi + 1ULL;\n" + ret, 0x2000),
+        fn(PROLOGUE + f"    rsp -= 8ULL;\n    rax = {call(0x2000, 'rdi, rsi, rdx, rcx, r8, r9, svm::rd<uint64_t>(rsp + 8ULL), '
+           'svm::rd<uint64_t>(rsp + 16ULL), svm::rd<uint64_t>(rsp + 24ULL), svm::rd<uint64_t>(rsp + 32ULL)')};\n"
+           "    rsp += 8ULL;\n" + ret, 0x1000),
+        fn(PROLOGUE + f"    rax = {call(0x4000)};\n" + ret, 0x3000),
+        fn(PROLOGUE + f"    rax = {call(0x3000)} + rdx;\n" + ret, 0x4000),
+        fn(PROLOGUE + "    rax = svm::rd<uint32_t>(rsp + 8ULL);\n" + ret, 0x5000),
+    ])
+    summ = callee_summaries([shard])
+    assert summ == {0x2000: {"rdi"}, 0x1000: {"rdi"}, 0x3000: {"rdx"}, 0x4000: {"rdx"}, 0x5000: {"a_stk0"}}, summ
+    assert callee_summaries([shard], only=[0x2000]) == {0x2000: {"rdi"}}
 
 
 def test_all_passes_disabled_is_the_identity():

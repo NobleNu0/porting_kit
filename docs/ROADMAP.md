@@ -323,6 +323,31 @@ the IR is parsed from it, so lifter provenance is there only when lifting in pro
 
 Each one is only worth doing once 2.1 can prove it per function.
 
+**Status of 1 and 2: done** (`stack_slots`, `param_recovery`, with `dead_stores`; all in `sysvmatch.ir_passes`).
+
+- The IR gained a control-flow graph over single statements (ifs, do-whiles and switches expanded), each YMM
+  register as its own variable, and strong liveness (a pure statement's reads count only if what it writes is
+  live). Liveness and a forward dataflow helper run on it.
+- `stack_slots` tracks rsp's offset from the frame base on every path. When every use of rsp is a load or store
+  at a constant offset (no stack address escapes, no unknown adjustment, one type per slot, no overlaps), slots
+  become locals: `var_N` below the return address, `arg_N` above it, initialized from the incoming stack words.
+  Pushes and pops become plain assignments.
+- `dead_stores` removes writes to any local that no path reads (registers, YMM registers including the
+  post-call clobber loop, promoted slots), and prunes what that leaves unused.
+- `callee_summaries` computes, to a least fixpoint over the call graph, which parameters each function may read:
+  registers and XMMs live at entry, and stack words its body loads (all of them once a stack address escapes).
+  `param_recovery` then passes zeros for the arguments a direct callee never reads, which lets `dead_stores`
+  remove the argument setup in the caller. The lifted signature itself stays uniform: dispatch-table and
+  indirect callers still use it.
+- On the synthetic corpora: 81 slots promoted, 457 arguments zeroed, 597 dead stores removed. The output is 26%
+  smaller than the text passes' output.
+- Each pass leaves code that compiles alone (`(void)` for a parameter or slot it leaves unread), because the
+  gate tries passes one at a time.
+
+These passes change object code, so tier `obj` quarantines them almost everywhere; tier `diff` proves them. A
+summary is an analysis of lifted bodies, not checked by the gate: the caller's check mocks its callees, and the
+mocks compare only the argument registers the original caller wrote.
+
 ### 2.6 Symbol and type recovery (M)
 
 The kit consumes `recovered_symbols.json` (function names and struct layouts) but cannot produce it.
@@ -345,9 +370,11 @@ functions. `tests/test_recover_symbols.py` recovers a stripped, hidden-visibilit
 ### Exit criteria
 
 - In a build of the synthetic corpus, every de-obfuscated body has `obj_identical`, SMT or differential
-  evidence, or was replaced by its raw body. `deobf_unproven` is zero. **Met** (`test_fuse_standalone`). On
-  that corpus both tiers report no `fail` or `unproven` function; tier `obj` quarantines stack frame elision in
-  most functions (it changes the code), tier `diff` keeps it in all but one.
+  evidence, or was replaced by its raw body. `deobf_unproven` is zero. **Met** in tier `diff`
+  (`test_fuse_standalone`). On that corpus tier `diff` reports no `fail` or `unproven` function (`test_diff_tier_proves_what_object_identity_cannot`).
+  Tier `obj` reports no `fail`; it quarantines the passes that change object code (stack slots, frame elision)
+  in most functions, and leaves unproven a function whose only change is zeroed call arguments (a tail call).
+  That function ships raw.
 - A deliberately wrong pass is caught, attributed to itself, and quarantined, in a test. **Met**
   (`test_deobf_gate`).
 - A synthetic C++ ELF with RTTI gets its class and method names recovered. **Met** (`test_recover_symbols`).

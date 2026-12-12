@@ -499,11 +499,16 @@ def _gate_files(files: list[Path], texts: dict[Path, str], drop: dict[Path, set[
     cache = json.loads(cache_path.read_text("utf-8")) if cache_path.exists() else {}
     checker, close = deobf_gate.make_checker(tier)
 
-    def one(f: Path) -> tuple[Path, deobf_gate.GateResult]:
-        pre, _st = transform_text(texts[f], drop.get(f, set()), def_nstk, frozenset())
-        return f, deobf_gate.gate_shard(pre, checker, cache)
+    from sysvmatch.deobfuscate import callee_summaries
 
     todo = [f for f in files if f not in skip]
+    pre = {f: transform_text(texts[f], drop.get(f, set()), def_nstk, frozenset())[0] for f in todo}
+    # Every direct call reaches the lifted body (--defsym), so each body's parameter summary holds at its calls.
+    summaries = callee_summaries(pre.values())
+
+    def one(f: Path) -> tuple[Path, deobf_gate.GateResult]:
+        return f, deobf_gate.gate_shard(pre[f], checker, cache, summaries=summaries)
+
     try:
         if tier == "diff":  # one sandbox
             results = [one(f) for f in todo]

@@ -729,6 +729,7 @@ _DEOBF_DIRECT_MAP: dict[int, tuple[str, str, int]] | None = None
 _DEOBF_CODEPTR_VAS: frozenset[int] | None = None
 _DEOBF_SUPERSEDED_VAS: frozenset[int] | None = None
 _DEOBF_DEF_NSTK: dict[int, int] | None = None
+_DEOBF_SUMMARIES: dict[int, frozenset[str]] | None = None
 _DEOBF_GATE: tuple[object, dict] | None = None  # (deobf_gate.Checker, verdict cache) when de-obfuscation is verified
 _SHARD_DEF_RE = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?[A-Za-z0-9_:]+\s+svm_va_([0-9a-fA-F]{8})\s*\(')
 
@@ -950,8 +951,13 @@ def rewrite_code_ptrs(txt: str, codeptr_vas: frozenset[int] | set[int]) -> tuple
 def _init_deobf_worker(
     direct_map_path: str, codeptr_vas: list[int] | None = None, superseded_vas: list[int] | None = None,
     def_nstk: dict[int, int] | None = None, verify_tier: str = "none", cache_path: str = "",
+    summaries_path: str = "",
 ) -> None:
     global _DEOBF_SYMS, _DEOBF_DIRECT_MAP, _DEOBF_CODEPTR_VAS, _DEOBF_SUPERSEDED_VAS, _DEOBF_DEF_NSTK, _DEOBF_GATE
+    global _DEOBF_SUMMARIES
+    sp = Path(summaries_path) if summaries_path else None
+    _DEOBF_SUMMARIES = ({int(k, 16): frozenset(v) for k, v in json.loads(sp.read_text("utf-8")).items()}
+                        if sp is not None and sp.exists() else None)
     _DEOBF_SYMS = _load_recovered_syms()
     p = Path(direct_map_path)
     if p.exists():
@@ -998,7 +1004,7 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
 
         checker, cache = _DEOBF_GATE
         res = deobf_gate.gate_shard(raw_txt, checker, cache, sym_map=sym_map, struct_layouts=struct_layouts,
-                                    direct_callee_map=_DEOBF_DIRECT_MAP)
+                                    direct_callee_map=_DEOBF_DIRECT_MAP, summaries=_DEOBF_SUMMARIES)
         deob_txt, stats = res.text, res.stats
         verdicts = [v.to_json() for v in res.verdicts.values()]
         cache_updates = res.cache_updates
@@ -1008,6 +1014,7 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
             sym_map=sym_map,
             struct_layouts=struct_layouts,
             direct_callee_map=_DEOBF_DIRECT_MAP,
+            summaries=_DEOBF_SUMMARIES,
         )
     used_fp: set[int] = set()
     if _DEOBF_CODEPTR_VAS:
@@ -1541,6 +1548,20 @@ def main() -> None:
             json.dumps({str(k): list(v) for k, v in def_sig_by_va.items() if k not in runtime_hook_vas}),
             encoding="utf-8",
         )
+        # Parameter summaries for direct callees only: a runtime hook may replace a body with code that reads more.
+        from sysvmatch.deobfuscate import callee_summaries
+
+        summaries_path = out_build_dir / "callee_summaries.json"
+        def built_text(sp: Path) -> str:  # as the workers see it: an override supersedes the stale definition
+            txt = sp.read_text("utf-8", errors="replace")
+            if superseded_vas and sp.parent.name not in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
+                txt = strip_superseded_defs(txt, frozenset(superseded_vas))[0]
+            return txt
+
+        summ = callee_summaries((built_text(sp) for sp in shards),
+                                only=[k for k in def_sig_by_va if k not in runtime_hook_vas])
+        summaries_path.write_text(json.dumps({f"0x{k:x}": sorted(v) for k, v in sorted(summ.items())}) + "\n",
+                                  encoding="utf-8")
         deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
         tasks = [(str(sp), str(dp), args.rebuild) for sp, dp in zip(shards, deobf_paths)]
         corpus_agg = {
@@ -1569,7 +1590,7 @@ def main() -> None:
         with ProcessPoolExecutor(
             max_workers=deobf_workers, initializer=_init_deobf_worker,
             initargs=(str(DIRECT_CALLEE_MAP_PATH), sorted(codeptr_vas) or None, sorted(superseded_vas) or None,
-                      def_nstk or None, args.deobf_verify, str(verdict_cache_path)),
+                      def_nstk or None, args.deobf_verify, str(verdict_cache_path), str(summaries_path)),
         ) as dex:
             for st, rem_callees, used_fp, verdicts, cache_updates in dex.map(_deobfuscate_shard_task, tasks, chunksize=8):
                 all_verdicts += verdicts

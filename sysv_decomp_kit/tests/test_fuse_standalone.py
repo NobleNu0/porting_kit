@@ -251,11 +251,12 @@ def test_fused_host_matches_the_original_library(host):
 
 
 def test_deobfuscated_host_matches_the_original_library(corpus):
-    """Each function ships de-obfuscated only when its object code is unchanged by the passes; the rest ship raw."""
+    """Each function ships de-obfuscated only when its object code is unchanged by the passes; the rest ship raw.
+    A function whose only changes cannot keep the object code (zeroed call arguments) is unproven and ships raw."""
     t, funcs, work = corpus
     res, exe, bundle = _build_host(t, work, "build_deobf", deobfuscate="obj")
     d = res.manifest["deobfuscation"]
-    assert d["tier"] == "obj" and d["fail"] == 0 and d["unproven"] == 0 and d["pass"] > 0, d
+    assert d["tier"] == "obj" and d["fail"] == 0 and d["pass"] > 0 and d["unproven"] <= 1, d
     assert set(d["by_evidence"]) == {"obj_identical"}
     run = subprocess.run([str(exe), str(bundle), *_argv(funcs, CALLS)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stdout + run.stderr
@@ -273,6 +274,18 @@ def test_deobfuscated_host_matches_the_original_library(corpus):
     finally:
         deobf_gate.Checker.check = real
     assert calls == [] and again.manifest["rebuilt_objects"] == 0
+
+
+def test_diff_tier_proves_what_object_identity_cannot(corpus):
+    """Tier diff: differential execution vouches for the passes that change object code (stack slots, zeroed
+    arguments, frame elision); no body fails or stays unproven, and the host still matches the library."""
+    t, funcs, work = corpus
+    res, exe, bundle = _build_host(t, work, "build_deobf_diff", deobfuscate="diff")
+    d = res.manifest["deobfuscation"]
+    assert d["tier"] == "diff" and d["fail"] == 0 and d["unproven"] == 0 and d["by_evidence"].get("diff_sysv", 0) > 0, d
+    run = subprocess.run([str(exe), str(bundle), *_argv(funcs, CALLS)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.split("\n")[1:-1] == _reference(t, CALLS)
 
 
 def test_rebuild_reuses_unchanged_objects(corpus, host):

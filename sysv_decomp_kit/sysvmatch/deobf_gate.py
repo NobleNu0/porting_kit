@@ -201,11 +201,12 @@ def _key(tier: str, raw_tu: str, cand_tu: str) -> str:
 
 def gate_shard(raw_text: str, checker: Checker, cache: dict[str, dict] | None = None,
                sym_map: dict | None = None, struct_layouts: dict | None = None,
-               direct_callee_map: dict | None = None) -> GateResult:
+               direct_callee_map: dict | None = None, summaries: dict | None = None) -> GateResult:
     """De-obfuscate a shard, keeping the passes' output only for functions that pass `checker`."""
     cache = cache if cache is not None else {}
     updates: dict[str, dict] = {}
-    kw = dict(sym_map=sym_map, struct_layouts=struct_layouts, direct_callee_map=direct_callee_map)
+    kw = dict(sym_map=sym_map, struct_layouts=struct_layouts, direct_callee_map=direct_callee_map, summaries=summaries,
+              memo={})  # the trials change one function's passes at a time
 
     def run(disabled: dict[int, frozenset[str]], applied: dict | None = None):
         txt, st = deobfuscate_shard_cpp(raw_text, disabled_by_va=disabled, applied_by_va=applied, **kw)

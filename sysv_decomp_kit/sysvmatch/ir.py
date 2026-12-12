@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 INDENT = "    "
 FUNC_HDR_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+svm_va_([0-9a-fA-F]{8})\s*\(')
@@ -45,6 +45,11 @@ INC_RE = re.compile(r"(\+\+|--)\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*(\+\+|--)")
 TERMINAL_EXPR_RE = re.compile(r"^(?:SVM_LIFT_FAULT\(|__builtin_trap\(|__builtin_unreachable\()")
 FLAGS = ("fl_cf", "fl_zf", "fl_sf", "fl_of", "fl_pf")
 MEM = "mem"
+# Each YMM register is its own variable for dataflow: `ymm[3]` is `ymm_3`; an index that is not a literal is all.
+YMM_VARS = tuple(f"ymm_{i}" for i in range(16))
+_YMM_LIT_RE = re.compile(r"\bymm\[(\d+)\]")
+VOID_USE_RE = re.compile(r"^\(void\)\s*\w+$|^static_cast<void>\(\w+\)$")
+YMM_CLOBBER_RE = re.compile(r"^for \(int _zi = (\d+); _zi < 16; \+\+_zi\) ymm\[_zi\] = svm::Ymm\{\};$")
 # The lifter's machine state: always variables, declared or not (a hand-written body may omit the prologue).
 MACHINE_STATE = frozenset({"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
                            "r13", "r14", "r15", "ymm", "stk", "fl_df", *FLAGS})
@@ -506,6 +511,8 @@ class Function:
                     names |= decl_names(n.a["text"])
                 elif n.kind == "assign":
                     names.add(_base(n.a["dst"]))
+            if "ymm" in names:
+                names |= set(YMM_VARS)
             self._locals = frozenset(names)
         return self._locals
 
@@ -585,6 +592,27 @@ def reads_memory(text: str) -> bool:
     return bool(MEM_READ_RE.search(text) or CALL_RE.search(text))
 
 
+def vars_in(text: str, local: frozenset[str]) -> set[str]:
+    """The locals an expression mentions, each YMM register separately."""
+    v = idents(_YMM_LIT_RE.sub(lambda m: f"ymm_{m.group(1)}", text))
+    if "ymm" in v:
+        v |= set(YMM_VARS)
+    return (v - {"ymm"}) & local
+
+
+def dst_vars(dst: str, op: str, local: frozenset[str]) -> tuple[set[str], bool]:
+    """The variables an assignment target writes, and whether it writes all of them (a kill)."""
+    if re.fullmatch(r"[A-Za-z_]\w*", dst):
+        return ({dst} & local), op == "="
+    m = re.fullmatch(r"ymm\[(\d+)\](\.\w+(?:\[\d+\])?)?", dst)
+    if m and "ymm" in local:
+        return {f"ymm_{m.group(1)}"}, m.group(2) is None and op == "="
+    base = _base(dst)
+    if base == "ymm":
+        return vars_in(dst, local), False
+    return ({base} & local), False
+
+
 def defs_uses(n: Node, local: frozenset[str]) -> tuple[set[str], set[str]]:
     """Variables a simple node writes and reads (compound nodes: the union of their parts, writes as may-writes)."""
     k, a = n.kind, n.a
@@ -595,16 +623,21 @@ def defs_uses(n: Node, local: frozenset[str]) -> tuple[set[str], set[str]]:
             d |= cd
             u |= cu
         for t in n.text_fields():
-            u |= idents(t) & local
+            u |= vars_in(t, local)
             if reads_memory(t):
                 u.add(MEM)
         return d, u
     if k == "raw":
-        v = idents(a["text"]) & local
+        if (m := YMM_CLOBBER_RE.match(a["text"])) and "ymm" in local:
+            return {f"ymm_{i}" for i in range(int(m.group(1)), 16)}, set()
+        v = vars_in(a["text"], local)
         return v | {MEM}, v | {MEM}
     d, u = set(), set()
-    for t in n.text_fields():
-        u |= idents(t) & local
+    fields = n.text_fields()
+    if k == "assign":
+        fields = [a["expr"]]
+    for t in fields:
+        u |= vars_in(t, local)
         if reads_memory(t):
             u.add(MEM)
         if is_impure(t):
@@ -614,16 +647,17 @@ def defs_uses(n: Node, local: frozenset[str]) -> tuple[set[str], set[str]]:
                 v = m.group(2) or m.group(3)
                 if v in local:
                     d.add(v)
-    if k == "expr" and not re.match(r"^\(void\)\s*\w+$|^static_cast<void>\(\w+\)$", a["expr"]):
+    if k == "expr" and not VOID_USE_RE.match(a["expr"]):
         d.add(MEM)  # an expression statement is there for its effect
         u.add(MEM)
     if k == "assign":
-        base = _base(a["dst"])
-        u -= {base} if a["dst"] == base and a["op"] == "=" and base not in (idents(a["expr"]) & local) else set()
-        if base in local:
-            d.add(base)
-            if a["dst"] != base or a["op"] != "=":
-                u.add(base)
+        dv, full = dst_vars(a["dst"], a["op"], local)
+        u |= vars_in(a["dst"], local) - (dv if full else set())
+        if reads_memory(a["dst"]):
+            u.add(MEM)
+        d |= dv
+        if not full:
+            u |= dv
     elif k == "store":
         d.add(MEM)
     elif k == "decl":
@@ -631,6 +665,32 @@ def defs_uses(n: Node, local: frozenset[str]) -> tuple[set[str], set[str]]:
         d |= names & local
         u -= names
     return d, u
+
+
+def kills(kind: str, n: Node | None, d: set[str]) -> set[str]:
+    """What an item certainly overwrites: its writes, unless it is a condition, raw text (it may not run them) or
+    a partial write."""
+    if n is None or kind != "stmt":
+        return set()
+    if n.kind == "raw":
+        return d if YMM_CLOBBER_RE.match(n.a["text"]) else set()
+    if n.kind == "assign":
+        dv, full = dst_vars(n.a["dst"], n.a["op"], frozenset(d) | {"ymm"})
+        return (d - dv) | (dv if full else set())
+    return d
+
+
+def is_pure_def(kind: str, n: Node | None, d: set[str]) -> bool:
+    """A statement whose only effect is writing locals (strong liveness may drop its reads)."""
+    if n is None or kind != "stmt" or MEM in d:
+        return False
+    if n.kind == "expr":
+        return bool(VOID_USE_RE.match(n.a["expr"]))  # `(void)x;` reads nothing that matters
+    if not d:
+        return False
+    if n.kind == "raw":
+        return bool(YMM_CLOBBER_RE.match(n.a["text"]))
+    return n.kind in ("assign", "decl")
 
 
 def label_refs(nodes: Iterable[Node]) -> dict[str, int]:
@@ -655,56 +715,188 @@ def flat(nodes: list[Node]) -> list[tuple[Node, list[Node]]]:
     return out
 
 
-def successors(stmts: list[Node]) -> list[list[int]]:
-    """Successor indices of each flat statement (len(stmts) = function exit)."""
-    where = {n.a["name"]: i for i, n in enumerate(stmts) if n.kind == "label"}
-    exit_ = len(stmts)
-    out = []
-    for i, n in enumerate(stmts):
-        nxt = [i + 1] if i + 1 < len(stmts) else [exit_]
-        k = n.kind
-        if k == "goto":
-            out.append([where.get(n.a["target"], exit_)])
-        elif k == "branch":
-            out.append(nxt + [where.get(n.a["target"], exit_)])
-        elif k == "return":
-            out.append([exit_])
-        elif k == "expr" and TERMINAL_EXPR_RE.match(n.a["expr"]):
-            out.append([exit_])
-        elif k == "switch":
-            tg = [where.get(t, exit_) for c in n.body or [] for x in c.walk() if x.kind == "goto" for t in [x.a["target"]]]
-            out.append(sorted(set(tg)) + ([] if any(c.a["value"] == "default" for c in n.body or []) else nxt))
-        elif k in ("raw", "if", "dowhile", "case"):
-            tg = [where.get(t, exit_) for x in n.walk() for t in (
-                [x.a["target"]] if x.kind in ("goto", "branch") else GOTO_ANY_RE.findall(x.a["text"]) if x.kind == "raw" else [])]
-            out.append(nxt + sorted(set(tg)))
-        else:
-            out.append(nxt)
-    return out
+@dataclass
+class Graph:
+    """The function's control flow over single statements. An item is ("stmt", node), ("test", node) for the
+    condition of a branch, if, do-while or switch, or ("nop", node or None) for a label or a jump the structure
+    implies. Index len(items) is the function's exit."""
+    items: list[tuple[str, Node | None]]
+    succ: list[list[int]]
+
+    @property
+    def exit(self) -> int:
+        return len(self.items)
+
+    def preds(self) -> list[list[int]]:
+        out: list[list[int]] = [[] for _ in range(len(self.items) + 1)]
+        for i, ss in enumerate(self.succ):
+            for s_ in ss:
+                out[s_].append(i)
+        return out
 
 
-def liveness(f: Function, stmts: list[Node] | None = None) -> tuple[list[Node], list[frozenset[str]]]:
-    """Live-out sets of the function's flat top-level statements (backward dataflow to a fixpoint)."""
-    if stmts is None:
-        stmts = [n for n, _h in flat(f.body)]
+def graph(body: list[Node]) -> Graph:
+    items: list[tuple[str, Node | None]] = []
+    falls: list[bool] = []
+    targets: list[list[str]] = []
+    labels: dict[str, int] = {}
+    fresh = iter(range(1, 1 << 30))
+
+    def add(kind: str, n: Node | None, falls_through: bool = True, tg: Iterable[str] = ()) -> int:
+        items.append((kind, n))
+        falls.append(falls_through)
+        targets.append(list(tg))
+        return len(items) - 1
+
+    def place(name: str) -> None:
+        labels[name] = len(items)
+
+    def seq(nodes: list[Node]) -> None:
+        for n in nodes:
+            k = n.kind
+            if k in ("line", "block"):
+                seq(n.body or [])
+            elif k == "label":
+                place(n.a["name"])
+                add("nop", n)
+            elif k == "goto":
+                add("stmt", n, False, [n.a["target"]])
+            elif k == "branch":
+                add("test", n, True, [n.a["target"]])
+            elif k == "return" or (k == "expr" and TERMINAL_EXPR_RE.match(n.a["expr"])):
+                add("stmt", n, False, ["#exit"])
+            elif k == "if":
+                els, end = f"#{next(fresh)}", f"#{next(fresh)}"
+                add("test", n, True, [els])
+                seq(n.body or [])
+                if n.orelse is not None:
+                    add("nop", None, False, [end])
+                    place(els)
+                    seq(n.orelse)
+                    place(end)
+                else:
+                    place(els)
+            elif k == "dowhile":
+                top = f"#{next(fresh)}"
+                place(top)
+                add("nop", None)
+                seq(n.body or [])
+                add("test", n, True, [top])
+            elif k == "switch":
+                i_sw = add("test", n, False)
+                end = f"#{next(fresh)}"
+                cases = [c for c in n.body or [] if c.kind == "case"]
+                for c in n.body or []:
+                    if c.kind == "case":
+                        name = f"#{next(fresh)}"
+                        place(name)
+                        targets[i_sw].append(name)
+                        add("nop", c)
+                        seq(c.body or [])
+                    else:
+                        seq([c])
+                if not any(c.a["value"] == "default" for c in cases):
+                    targets[i_sw].append(end)
+                place(end)
+            elif k == "raw":
+                add("stmt", n, True, GOTO_ANY_RE.findall(n.a["text"]))
+            else:
+                add("stmt", n)
+
+    seq(body)
+    exit_ = len(items)
+    succ = []
+    for i in range(len(items)):
+        out = [i + 1] if falls[i] else []
+        out += [exit_ if t == "#exit" else labels.get(t, exit_) for t in targets[i]]
+        succ.append(sorted(set(out)))
+    return Graph(items, succ)
+
+
+def item_defs_uses(kind: str, n: Node | None, local: frozenset[str]) -> tuple[set[str], set[str]]:
+    if n is None or kind == "nop":
+        return set(), set()
+    if kind == "test":
+        t = n.a["expr"] if n.kind == "switch" else n.a["cond"]
+        u = idents(t) & local
+        d: set[str] = set()
+        if reads_memory(t):
+            u.add(MEM)
+        if is_impure(t):
+            d.add(MEM)
+        return d, u
+    return defs_uses(n, local)
+
+
+def solve_liveness(f: Function, g: Graph, strong: bool = False) -> tuple[list[frozenset[str]], list[frozenset[str]]]:
+    """Live-in (one per item, plus the exit) and live-out sets of every graph item. `strong`: a pure statement's
+    reads count only when something it writes is live (so chains of dead assignments are dead)."""
     local = f.locals
-    du = [defs_uses(n, local) for n in stmts]
-    # a compound statement or raw text may not run its writes: they do not kill
-    kills = [set() if n.kind in COMPOUND or n.kind == "raw" else d for n, (d, _u) in zip(stmts, du)]
-    succ = successors(stmts)
-    n = len(stmts)
-    live_in: list[frozenset[str]] = [frozenset()] * (n + 1)
-    live_out: list[frozenset[str]] = [frozenset()] * n
+    du = [item_defs_uses(k, n, local) for k, n in g.items]
+    kill = [kills(k, n, d) for (k, n), (d, _u) in zip(g.items, du)]
+    pure = [strong and is_pure_def(k, n, d) for (k, n), (d, _u) in zip(g.items, du)]
+    count = len(g.items)
+    live_in: list[frozenset[str]] = [frozenset()] * (count + 1)
+    live_out: list[frozenset[str]] = [frozenset()] * count
     changed = True
     while changed:
         changed = False
-        for i in range(n - 1, -1, -1):
-            out = frozenset().union(*(live_in[s] for s in succ[i])) if succ[i] else frozenset()
-            inn = frozenset((out - kills[i]) | du[i][1])
+        for i in range(count - 1, -1, -1):
+            out = frozenset().union(*(live_in[s_] for s_ in g.succ[i])) if g.succ[i] else frozenset()
+            uses = du[i][1] if not pure[i] or (du[i][0] & out) else set()
+            inn = frozenset((out - kill[i]) | uses)
             if out != live_out[i] or inn != live_in[i]:
                 live_out[i], live_in[i] = out, inn
                 changed = True
-    return stmts, live_out
+    return live_in, live_out
+
+
+def liveness(f: Function, g: Graph | None = None, strong: bool = False) -> tuple[list[Node], list[frozenset[str]]]:
+    """Live-out sets of every statement and condition in the function, nested ones included, in graph order."""
+    g = g or graph(f.body)
+    _live_in, live_out = solve_liveness(f, g, strong)
+    keep = [i for i, (k, n) in enumerate(g.items) if k != "nop" and n is not None]
+    return [g.items[i][1] for i in keep], [live_out[i] for i in keep]
+
+
+def live_at_entry(f: Function, g: Graph | None = None, strong: bool = True) -> frozenset[str]:
+    """Variables read before they are written on some path from the function's entry."""
+    g = g or graph(f.body)
+    if not g.items:
+        return frozenset()
+    return solve_liveness(f, g, strong)[0][0]
+
+
+def forward(g: Graph, init: Any, transfer: Callable[[str, Node | None, Any], Any],
+            meet: Callable[[list[Any]], Any]) -> list[Any]:
+    """Forward dataflow: the state before each item (None where unreached). `transfer(kind, node, state)` gives
+    the state after an item; `meet` joins the states of an item's predecessors. States must compare with ==."""
+    count = len(g.items)
+    preds = g.preds()
+    before: list[Any] = [None] * (count + 1)
+    after: list[Any] = [None] * count
+    before[0] = init
+    work = list(range(count))
+    budget = 64 * (count + 1)
+    while work and budget:
+        budget -= 1
+        i = work.pop(0)
+        if i > 0 or preds[0]:
+            ins = [after[p] for p in preds[i] if after[p] is not None]
+            if i == 0:
+                ins.append(init)
+            before[i] = meet(ins) if ins else None
+        if before[i] is None:
+            continue
+        out = transfer(*g.items[i], before[i])
+        if out != after[i]:
+            after[i] = out
+            for s_ in g.succ[i]:
+                if s_ < count and s_ not in work:
+                    work.append(s_)
+    if work:
+        raise RuntimeError("forward dataflow did not converge")
+    return before[:count]
 
 
 def remove(n: Node, f: Function) -> bool:

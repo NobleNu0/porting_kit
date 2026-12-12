@@ -34,6 +34,7 @@ class Ctx:
     sym_map: dict[int, dict[str, Any]] | None = None
     struct_layouts: dict[str, list[dict[str, Any]]] | None = None
     fuse_vas: dict[int, str] = field(default_factory=dict)
+    summaries: dict[int, frozenset[str]] = field(default_factory=dict)  # callee VA -> parameters it reads
 
     def bump(self, key: str, n: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + n
@@ -477,7 +478,9 @@ def stack_frame_elision(f: Function, ctx: Ctx) -> None:
             pre.append(from_line("(void)rax;", n.indent))
             continue
         pre.append(n)
-    tail = from_line(" ".join(f"(void){s};" for s in present), ir.INDENT) if present else None
+    marked = ir.idents(" ".join(line_text(n) for n in pre))
+    to_mark = [x for x in present if x not in marked]
+    tail = from_line(" ".join(f"(void){s};" for s in to_mark), ir.INDENT) if to_mark else None
     if tail is not None:
         pre.append(tail)
     if pre:
@@ -599,17 +602,459 @@ def symbol_comments(f: Function, ctx: Ctx) -> None:
                 n.trail += f" /* {cls}+0x{off:x}:{fields[off]} */"
 
 
+# ---- 2.5: passes that lead toward rewriting ----------------------------------------------------------------------
+def holders(nodes: list[Node]) -> Iterator[tuple[list[Node], int, Node]]:
+    """Every node with the list that holds it, pre-order (inside lines and blocks too)."""
+    for i, n in enumerate(nodes):
+        yield nodes, i, n
+        for sub in (n.body, n.orelse):
+            if sub is not None:
+                yield from holders(sub)
+
+
+def map_text(n: Node, fn: Callable[[str], str]) -> bool:
+    """Applies `fn` to every expression attribute of a node (not its children); True if one changed."""
+    keys = {"assign": ("dst", "expr"), "store": ("addr", "value"), "expr": ("expr",), "return": ("expr",),
+            "branch": ("cond",), "if": ("cond",), "dowhile": ("cond",), "switch": ("expr",), "decl": ("text",),
+            "raw": ("text",)}.get(n.kind, ())
+    changed = False
+    for k in keys:
+        if n.a.get(k):
+            new = fn(n.a[k])
+            if new != n.a[k]:
+                n.a[k] = new
+                changed = True
+    return changed
+
+
+def call_args(text: str, head: re.Pattern[str]) -> Iterator[tuple[int, int, re.Match[str], str]]:
+    """Each `head(...)` in `text`: (start, end after its closing parenthesis, head match, argument text)."""
+    pos = 0
+    while (m := head.search(text, pos)) is not None:
+        depth, j = 1, m.end()
+        while j < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+        if depth:
+            return
+        yield m.start(), j, m, text[m.end() : j - 1]
+        pos = j
+
+
+def strip_parens(e: str) -> str:
+    e = e.strip()
+    while e.startswith("(") and e.endswith(")"):
+        depth = 0
+        for k, ch in enumerate(e):
+            depth += {"(": 1, ")": -1}.get(ch, 0)
+            if depth == 0 and k != len(e) - 1:
+                return e
+        e = e[1:-1].strip()
+    return e
+
+
+def int_const(e: str) -> int | None:
+    """The value of an integer literal, possibly wrapped in parentheses and 64-bit static_casts."""
+    e = strip_parens(e)
+    while (m := re.fullmatch(r"static_cast<u?int64_t>\((.*)\)", e, re.S)) and strip_parens("(" + m.group(1) + ")") != "(" + m.group(1) + ")":
+        e = strip_parens(m.group(1))
+    m = re.fullmatch(r"(-?)(0x[0-9a-fA-F]+|\d+)(?:ULL|LL|UL|U|L)?", e)
+    return (-1 if m.group(1) else 1) * int(m.group(2), 0) if m else None
+
+
+_RSP_OFF_RE = re.compile(r"rsp(?:\s*([+-])\s*(.+))?", re.S)
+_RD_HEAD_RE = re.compile(r"\bsvm::rd<([\w:]+)>\(")
+_STK_DECL_RE = re.compile(r"^alignas\(\d+\)\s+uint8_t\s+stk\[(\d+)\](?:\{\})?$")
+_RSP_DECL_RE = re.compile(r"^uint64_t\s+rsp\s*=\s*reinterpret_cast<uint64_t>\(&stk\[(\d+)\]\)$")
+_SLOT_TYPES = {"uint8_t": 1, "int8_t": 1, "uint16_t": 2, "int16_t": 2, "uint32_t": 4, "int32_t": 4,
+               "uint64_t": 8, "int64_t": 8, "float": 4, "double": 8}
+_RSP_RE = re.compile(r"\brsp\b")
+
+
+def rsp_offset(addr: str) -> int | None:
+    """K for an address `rsp`, `rsp + K` or `rsp - K` (K a literal), else None."""
+    m = _RSP_OFF_RE.fullmatch(strip_parens(addr))
+    if not m:
+        return None
+    if not m.group(1):
+        return 0
+    k = int_const(m.group(2))
+    return None if k is None else (k if m.group(1) == "+" else -k)
+
+
+def _rsp_update(n: Node) -> int | None:
+    if n.kind == "assign" and n.a["dst"] == "rsp" and n.a["op"] in ("+=", "-="):
+        k = int_const(n.a["expr"])
+        if k is not None:
+            return k if n.a["op"] == "+=" else -k
+    return None
+
+
+def _kids(n: Node) -> list[Node]:
+    return [c for x in n.body or [] for c in (x.body or [] if x.kind == "line" else [x])]
+
+
+def _normalize_rsp_blocks(nodes: list[Node]) -> None:
+    """push blocks -> `rsp -= 8ULL; svm::wr<uint64_t>(rsp, X);`; `sub/add rsp, K` blocks -> `rsp -= K;`."""
+    for holder, _i, n in list(holders(nodes)):
+        if n.kind != "block":
+            continue
+        kids = [c for c in _kids(n) if c.kind != "blank"]
+        texts = [line_text(_without_trail(c)) for c in kids]
+        new: list[str] | None = None
+        if len(kids) == 3 and (m := re.fullmatch(r"uint64_t _pv = (?:static_cast<uint64_t>\((\w+)\)|(\w+));", texts[0])) \
+                and texts[1] == "rsp -= 8ULL;" and texts[2] == "svm::wr<uint64_t>(rsp, _pv);":
+            new = ["rsp -= 8ULL;", f"svm::wr<uint64_t>(rsp, {m.group(1) or m.group(2)});"]
+        elif len(kids) == 4 and texts[0] in ("uint64_t _a = rsp;", "uint64_t _a = static_cast<uint64_t>(rsp);") \
+                and (mb := re.fullmatch(r"uint64_t _b = (.+);", texts[1])) \
+                and (k := int_const(mb.group(1))) is not None and (mr := re.fullmatch(
+                    r"uint64_t _r = static_cast<uint64_t>\(_a ([+-]) _b\);", texts[2])) \
+                and texts[3] == "rsp = static_cast<uint64_t>(_r);":
+            new = [f"rsp {mr.group(1)}= {k}ULL;"]
+        if new is not None:
+            at = next(j for j, x in enumerate(holder) if x is n)
+            holder[at : at + 1] = [from_line(t, n.indent) for t in new]
+
+
+def _slot_name(off: int) -> str:
+    d = off + 8  # relative to rsp at entry (the return address slot)
+    return f"arg_{d - 8:x}" if d >= 8 else ("ret_slot" if d == 0 else f"var_{-d:x}")
+
+
+def _slot_init(off: int, ty: str, words: dict[int, str]) -> str:
+    size = _SLOT_TYPES[ty]
+    word = off // 8 * 8
+    src = words.get(word) if off >= 0 and off + size <= word + 8 else None
+    if src is None:
+        return "0"
+    shift = (off - word) * 8
+    val = f"({src} >> {shift})" if shift else src
+    if ty in ("float", "double"):
+        return f"__builtin_bit_cast({ty}, static_cast<uint{size * 8}_t>({val}))"
+    return src if ty == "uint64_t" and not shift else f"static_cast<{ty}>({val})"
+
+
+@dataclass
+class Frame:
+    """The simulated stack of a function, on a copy whose push and `sub rsp` blocks are single statements."""
+    cand: Function
+    p: int  # prologue length (top-level statements, the entry marker included)
+    stk_n: int
+    rsp_m: int
+    words: dict[int, str]  # frame offset -> incoming stack argument the prologue stores there
+    drop: list[Node]  # those prologue stores
+    slots: dict[int, str]  # frame offset -> type of every load and store in the body
+    reads: set[int]  # frame offsets the body loads
+    uses: list[tuple[Node, int]]  # body nodes that use rsp, with rsp's offset from the frame base there
+
+
+def frame(f: Function) -> Frame | None:
+    """None when rsp is used other than as a constant-offset load or store at a depth known on every path (an
+    escaping stack address, an unknown adjustment) or a slot is accessed with two types or overlaps another."""
+    p = prologue_len(f)
+    if not p:
+        return None
+    cand = f.copy()
+    pro = [c for n in cand.body[:p] for c in ([n] if n.kind != "line" else n.body or [])]
+    stk_n = rsp_m = None
+    words: dict[int, str] = {}
+    drop: list[Node] = []
+    for n in pro:
+        t = line_text(_without_trail(n)).rstrip(";")
+        if (m := _STK_DECL_RE.match(t)) and n.kind == "decl":
+            stk_n = int(m.group(1))
+        elif (m := _RSP_DECL_RE.match(t)) and n.kind == "decl":
+            rsp_m = int(m.group(1))
+        elif n.kind == "store" and n.a["ty"] == "uint64_t" and re.fullmatch(r"a_stk\d+", n.a["value"]) \
+                and (k := rsp_offset(n.a["addr"])) is not None:
+            words[k] = n.a["value"]
+            drop.append(n)
+        elif _RSP_RE.search(t) and t != "(void)rsp" and _rsp_update(n) is None:
+            return None  # the prologue uses the stack in a way this analysis does not know
+    if stk_n is None or rsp_m is None:
+        return None
+    body = cand.body[p:]
+    _normalize_rsp_blocks(body)
+    cand.body[p:] = body
+    g = ir.graph(cand.body)
+
+    def transfer(kind: str, n: Node | None, st: Any) -> Any:
+        if n is None or kind != "stmt" or st == "top":
+            return st
+        if n.kind == "decl" and _RSP_DECL_RE.match(n.a["text"]):
+            return 0
+        k = _rsp_update(n)
+        if k is not None:
+            return st + k
+        if n.kind == "raw" and _RSP_RE.search(n.a["text"]) or (n.kind == "assign" and n.a["dst"] == "rsp"):
+            return "top"
+        return st
+
+    before = ir.forward(g, 0, transfer, lambda xs: xs[0] if all(x == xs[0] for x in xs) else "top")
+    in_body = {id(x) for top in cand.body[p:] for x in top.walk()}
+    slots: dict[int, str] = {}
+    reads: set[int] = set()
+    uses: list[tuple[Node, int]] = []
+    for i, (kind, n) in enumerate(g.items):
+        if n is None or kind == "nop" or id(n) not in in_body or _rsp_update(n) is not None:
+            continue
+        if not any(_RSP_RE.search(t) for t in n.text_fields()):
+            continue
+        d = before[i]
+        if not isinstance(d, int):
+            return None
+        text = " ".join(n.text_fields())
+        found = [(m.group(1), rsp_offset(arg), False) for _a, _b, m, arg in call_args(text, _RD_HEAD_RE)]
+        if n.kind == "store" and (k := rsp_offset(n.a["addr"])) is not None:
+            found.append((n.a["ty"], k, True))
+        rest = text
+        for _a, _b, _m, arg in call_args(text, _RD_HEAD_RE):
+            if rsp_offset(arg) is not None:
+                rest = rest.replace(arg, "", 1)
+        if n.kind == "store" and rsp_offset(n.a["addr"]) is not None:
+            rest = rest.replace(n.a["addr"], "", 1)
+        if _RSP_RE.search(rest):
+            return None  # an escaping stack address
+        for ty, k, is_write in found:
+            if k is None:
+                continue
+            if ty not in _SLOT_TYPES or slots.setdefault(d + k, ty) != ty:
+                return None
+            if not is_write:
+                reads.add(d + k)
+        uses.append((n, d))
+    spans = sorted((off, off + _SLOT_TYPES[ty]) for off, ty in slots.items())
+    if any(a1_ > b0 for (_a0, a1_), (b0, _b1) in zip(spans, spans[1:])) or any(
+            off < -rsp_m or end > stk_n - rsp_m for off, end in spans):
+        return None
+    return Frame(cand, p, stk_n, rsp_m, words, drop, slots, reads, uses)
+
+
+def stack_slots(f: Function, ctx: Ctx) -> None:
+    """Simulated stack slots -> named locals (`var_N` below the return address, `arg_N` above it), when every use
+    of rsp is a constant-offset load or store at a known depth (no stack address escapes)."""
+    fr = frame(f)
+    if fr is None:
+        return
+    cand, slots = fr.cand, fr.slots
+
+    def rewrite(d: int) -> Callable[[str], str]:
+        def fn(text: str) -> str:
+            out, pos = [], 0
+            for a, b, _m, arg in call_args(text, _RD_HEAD_RE):
+                k = rsp_offset(arg)
+                if k is not None and d + k in slots:
+                    out += [text[pos:a], _slot_name(d + k)]
+                    pos = b
+            return "".join(out) + text[pos:]
+        return fn
+
+    for n, d in fr.uses:
+        map_text(n, rewrite(d))
+        if n.kind == "store" and (k := rsp_offset(n.a["addr"])) is not None:
+            for holder, i, x in holders(cand.body):
+                if x is n:
+                    m = ir.node("assign", n.indent, dst=_slot_name(d + k), op="=", expr=n.a["value"])
+                    m.trail, m.va = n.trail, n.va
+                    holder[i] = m
+                    break
+    for n in [x for top in cand.body[fr.p:] for x in top.walk() if _rsp_update(x) is not None]:
+        ir.remove(n, cand)
+    for n in fr.drop:
+        ir.remove(n, cand)
+    p2 = prologue_len(cand)
+    if any(_RSP_RE.search(t) or re.search(r"\bstk\b", t) for top in cand.body[p2:] for x in top.walk()
+           for t in x.text_fields()):
+        return
+    by_type: dict[str, list[str]] = {}
+    for off in sorted(slots):
+        by_type.setdefault(slots[off], []).append(f"{_slot_name(off)} = {_slot_init(off, slots[off], fr.words)}")
+    decls = [from_line(f"{ty} {', '.join(v)};", ir.INDENT) for ty, v in by_type.items()]
+    named = ir.idents(" ".join(v for vs in by_type.values() for v in vs))
+    unread = [x for x in f.params if re.fullmatch(r"a_stk\d+", x) and x not in named]
+    write_only = [_slot_name(off) for off in sorted(slots) if off not in fr.reads]
+    if unread or write_only:  # -Wunused-parameter (their prologue stores are gone), -Wunused-but-set-variable
+        decls.append(from_line(" ".join(f"(void){x};" for x in unread + write_only), ir.INDENT))
+    cand.body[p2 - 1 : p2 - 1] = decls
+    f.body[:] = cand.body
+    f.invalidate()
+    ctx.bump("stack_slots_promoted", len(slots))
+
+
+# Parameter recovery: which of the uniform signature's parameters a function reads, and zeros at call sites for
+# the ones its callees never read.
+GPR_PARAMS = ("rdi", "rsi", "rdx", "rcx", "r8", "r9")
+_DIRECT_CALL_RE = re.compile(r"\b(?:__)?svm_va_([0-9a-fA-F]{8})\(")
+_ZERO_ARG_RE = re.compile(r"^(?:0|0ULL|0LL|0U|__m128\{\})$")
+
+
+def signature_names(n_args: int) -> list[str] | None:
+    """Parameter names of the lifted signature with `n_args` parameters (6 GPRs, stack words, 8 XMMs)."""
+    if n_args < 14:
+        return None
+    return [*GPR_PARAMS, *(f"a_stk{i}" for i in range(n_args - 14)), *(f"a_xmm{i}" for i in range(8))]
+
+
+def zero_unused_args(f: Function, summaries: dict[int, frozenset[str]]) -> int:
+    """At direct calls to a function with a summary, replaces each argument it never reads with a zero."""
+    count = 0
+
+    def fn(text: str) -> str:
+        nonlocal count
+        out, pos = [], 0
+        for a, b, m, args in call_args(text, _DIRECT_CALL_RE):
+            used = summaries.get(int(m.group(1), 16))
+            parts = ir.split_top(args, ",")
+            names = signature_names(len(parts))
+            if used is None or names is None:
+                continue
+            new = []
+            for name, arg in zip(names, parts):
+                arg_s = arg.strip()
+                if name in used or _ZERO_ARG_RE.match(arg_s) or ir.is_impure(arg_s):
+                    new.append(arg_s)
+                else:
+                    new.append("__m128{}" if name.startswith("a_xmm") else "0ULL")
+                    count += 1
+            out += [text[pos:a], text[a : a + len(m.group(0))] + ", ".join(new) + ")"]
+            pos = b
+        return "".join(out) + text[pos:]
+
+    for top in f.body:
+        for n in top.walk():
+            if n.kind != "raw" and any(_DIRECT_CALL_RE.search(t) for t in n.text_fields()):
+                map_text(n, fn)
+    f.invalidate()
+    return count
+
+
+def used_params(f: Function, summaries: dict[int, frozenset[str]]) -> frozenset[str]:
+    """The parameters `f` may read: registers and XMMs live at entry (strong liveness, calls reading only what
+    their callees read), and the stack words its body loads (all of them when a stack address escapes)."""
+    params = f.params
+    if not f.body:
+        return frozenset(params)
+    cand = f.copy()
+    dead_flags(cand, Ctx({}))  # flag writes in `add rsp` blocks would hide the frame
+    zero_unused_args(cand, summaries)
+    live = ir.live_at_entry(cand)
+    used = {x for x in params if not x.startswith("a_stk") and x in live}
+    fr = frame(cand)
+    stk = [x for x in params if x.startswith("a_stk")]
+    if fr is None:
+        used |= set(stk)
+    else:
+        words = {off // 8 for off in fr.reads if off >= 0} | {(off + _SLOT_TYPES[fr.slots[off]] - 1) // 8
+                                                               for off in fr.reads if off >= 0}
+        used |= {x for x in stk if int(x[5:]) in words}
+    return frozenset(used)
+
+
+def referenced_params(f: Function) -> set[str]:
+    return set(f.params) & ir.idents("\n".join(t for top in f.body for x in top.walk() for t in x.text_fields()))
+
+
+def keep_params_referenced(f: Function, before: set[str]) -> None:
+    """`(void)p;` for each parameter the body mentioned before a pass and no longer does (-Wunused-parameter)."""
+    lost = [x for x in f.params if x in before - referenced_params(f)]
+    if lost:
+        at = prologue_len(f)
+        f.body[at:at] = [from_line(" ".join(f"(void){x};" for x in lost), ir.INDENT)]
+        f.invalidate()
+
+
+def param_recovery(f: Function, ctx: Ctx) -> None:
+    if ctx.summaries:
+        before = referenced_params(f)
+        ctx.bump("call_args_zeroed", zero_unused_args(f, ctx.summaries))
+        keep_params_referenced(f, before)
+
+
+def dead_stores(f: Function, ctx: Ctx) -> None:
+    """Writes to locals (registers, YMM registers, promoted slots) that no path reads, when the right-hand side
+    neither calls nor reads memory; strong liveness, so a chain of dead assignments goes at once. The prologue
+    is left alone. Block temporaries and parameters it leaves unused are pruned or marked, so it compiles alone."""
+    before = referenced_params(f)
+    for _ in range(16):
+        g = ir.graph(f.body)
+        _live_in, live_out = ir.solve_liveness(f, g, strong=True)
+        loc = f.locals
+        prologue = {id(x) for top in f.body[:prologue_len(f)] for x in top.walk()}  # keeps the entry marker
+        dead = []
+        for i, (k, n) in enumerate(g.items):
+            if n is None or k != "stmt" or id(n) in prologue or n.kind not in ("assign", "raw"):
+                continue
+            d, _u = ir.item_defs_uses(k, n, loc)
+            if not ir.is_pure_def(k, n, d) or d & live_out[i]:
+                continue
+            if n.kind == "assign" and (ir.is_impure(n.a["expr"]) or ir.reads_memory(n.a["expr"])):
+                continue
+            dead.append(n)
+        if not dead:
+            break
+        for n in dead:
+            ir.remove(n, f)
+        f.invalidate()
+        ctx.bump("dead_stores_removed", len(dead))
+    _prune_slot_decls(f)
+    unused_temps(f, Ctx({}))
+    keep_params_referenced(f, before)
+
+
+_SLOT_NAME_RE = re.compile(r"^(?:var_[0-9a-f]+|arg_[0-9a-f]+|ret_slot)$")
+
+
+def _prune_slot_decls(f: Function) -> None:
+    """Promoted-slot declarators (stack_slots) that nothing mentions any more."""
+    for holder, _i, n in list(holders(f.body)):
+        if n.kind != "decl":
+            continue
+        m = re.match(r"^((?:u?int(?:8|16|32|64)_t|float|double))\s+(.+)$", n.a["text"], re.S)
+        if not m:
+            continue
+        parts = ir.split_top(m.group(2), ",")
+        names = [re.match(r"\s*(\w+)", x).group(1) for x in parts]
+        if not names or not all(_SLOT_NAME_RE.match(x) for x in names):
+            continue
+        others = ir.idents("\n".join(t for top in f.body for x in top.walk() if x is not n and not (
+            x.kind == "expr" and ir.VOID_USE_RE.match(x.a["expr"])) for t in x.text_fields()))
+        keep = [x.strip() for x, nm in zip(parts, names) if nm in others]
+        if len(keep) == len(parts):
+            continue
+        gone = {nm for nm in names if nm not in others}
+        for v in [x for top in f.body for x in top.walk() if x.kind == "expr" and ir.VOID_USE_RE.match(x.a["expr"])
+                  and ir.idents(x.a["expr"]) & gone]:
+            ir.remove(v, f)
+        at_ok = any(x is n for x in holder)
+        if not at_ok:
+            continue
+        at = next(j for j, x in enumerate(holder) if x is n)
+        if keep:
+            new = from_line(f"{m.group(1)} {', '.join(keep)};", n.indent, n)
+            for k in ("_prologue_end",):
+                if n.a.get(k):
+                    new.a[k] = True
+            holder[at] = new
+        else:
+            if n.a.get("_prologue_end") and at > 0:
+                holder[at - 1].a["_prologue_end"] = True
+            del holder[at]
+    f.invalidate()
+
+
 PASS_FUNCS: dict[str, Callable[[Function, Ctx], None]] = {
     "direct_callee_fusion": direct_callee_fusion, "div8_helpers": div8_helpers, "dead_flags": dead_flags,
     "unused_temps": unused_temps, "fallthrough_gotos": fallthrough_gotos, "dead_labels": dead_labels,
     "if_else_diamonds": if_else_diamonds, "forward_skip_ifs": forward_skip_ifs, "identity_folding": identity_folding,
     "condition_fusion": condition_fusion, "do_while_loops": do_while_loops, "cast_cleanup": cast_cleanup,
     "stack_frame_elision": stack_frame_elision, "unused_locals": unused_locals, "musttail": musttail,
-    "symbol_comments": symbol_comments,
+    "symbol_comments": symbol_comments, "stack_slots": stack_slots, "dead_stores": dead_stores,
+    "param_recovery": param_recovery,
 }
 # dead_labels runs again once structuring has consumed labels.
 PIPELINE: tuple[str, ...] = (
     "direct_callee_fusion", "div8_helpers", "dead_flags", "unused_temps", "fallthrough_gotos", "dead_labels",
     "if_else_diamonds", "forward_skip_ifs", "dead_labels", "identity_folding", "condition_fusion", "do_while_loops",
-    "cast_cleanup", "stack_frame_elision", "unused_locals", "musttail", "symbol_comments",
+    "cast_cleanup", "param_recovery", "stack_slots", "dead_stores", "stack_frame_elision", "unused_locals", "musttail",
+    "symbol_comments",
 )
