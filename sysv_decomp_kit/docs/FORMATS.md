@@ -140,10 +140,12 @@ The per-function outcome (`status`, `evidence`, `quarantined`, `applied` passes)
 ## Callee summaries (`callee_summaries.json`)
 
 Written by `build_corpus --deobfuscate` to its build directory before the shards are de-obfuscated (`fuse`
-computes the same thing in memory). One key per lifted function, `"0x<va>"`, whose value is the sorted list of
-the lifted parameters it may read: `rdi`..`r9`, `a_stk<k>`, `a_xmm<k>` (`deobfuscate.callee_summaries`, a least
-fixpoint over the call graph). `param_recovery` passes a zero for every other argument at direct calls to that
-function. Functions with a runtime hook are left out, so their calls keep every argument.
+computes the same thing in memory). One key per lifted function, `"0x<va>"`, whose value maps each lifted
+parameter it may read (`rdi`..`r9`, `a_stk<k>`, `a_xmm<k>`; `deobfuscate.callee_summaries`, a least fixpoint
+over the call graph) to its kind (`deobfuscate.typed_summaries`): `ptr`, `int`, `f32`, `f64`, `vec` or `stk`.
+`param_recovery` passes a zero for every other argument at direct calls to that function, and `call_arg_types`
+marks the rest with their kinds. Functions with a runtime hook are left out, so their calls keep every argument.
+A list of parameter names (an older file) is read as parameters without kinds.
 
 ## Recovered symbols (`recovered_symbols.json`)
 

@@ -1,4 +1,4 @@
-"""Target description for a SysV-AMD64 ELF (e.g. a decrypted PS4 `eboot.bin`) and its address-space layout.
+"""Target description for a SysV-AMD64 ELF (e.g. a decrypted console executable) and its address-space layout.
 
 Every target-specific number the pipeline needs lives here, loaded from a JSON file (``target.json``) instead
 of being baked into the lifter / seeder / verifier. Point ``SYSVMATCH_TARGET`` at the file (worker processes
@@ -37,7 +37,7 @@ Symbol fields: ``stack_chk_fail_va`` (calls to it are elided with the canary che
 callers get ``__attribute__((returns_twice))``), ``noreturn_vas``.
 
 Missing layout fields are derived from the ELF program headers where possible (code = executable PT_LOAD,
-rw = writable PT_LOAD). Targets whose code and rodata share one PT_LOAD (typical for PS4 eboots) must set
+rw = writable PT_LOAD). Targets whose code and rodata share one PT_LOAD (typical for console executables) must set
 ``code_end`` and ``rodata`` explicitly, e.g. from section headers recovered offline.
 """
 from __future__ import annotations

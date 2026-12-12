@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from sysvmatch import ir
 from sysvmatch.ir import Function, Node
@@ -34,7 +34,9 @@ class Ctx:
     sym_map: dict[int, dict[str, Any]] | None = None
     struct_layouts: dict[str, list[dict[str, Any]]] | None = None
     fuse_vas: dict[int, str] = field(default_factory=dict)
-    summaries: dict[int, frozenset[str]] = field(default_factory=dict)  # callee VA -> parameters it reads
+    summaries: dict[int, Any] = field(default_factory=dict)  # callee VA -> parameters it reads (-> their kinds)
+    vtables: dict[str, list[int | None]] = field(default_factory=dict)  # class -> primary vtable slots
+    read_image: Callable[[int, int], bytes | None] | None = None  # (va, size) -> image bytes, for jump tables
 
     def bump(self, key: str, n: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + n
@@ -1042,6 +1044,432 @@ def _prune_slot_decls(f: Function) -> None:
     f.invalidate()
 
 
+# ---- `this`, fields and virtual slots -------------------------------------------------------------------------
+_CAST_WRAP_RE = re.compile(r"^static_cast<u?int64_t>\((.*)\)$", re.S)
+
+
+def strip_casts(e: str) -> str:
+    e = strip_parens(e)
+    while (m := _CAST_WRAP_RE.match(e)) and strip_parens("(" + m.group(1) + ")") != "(" + m.group(1) + ")":
+        e = strip_parens(m.group(1))
+    return e
+
+
+def base_offset(addr: str) -> tuple[str, int] | None:
+    """(V, K) for an address `V` or `V + K` (K a literal), else None."""
+    m = re.fullmatch(r"([A-Za-z_]\w*)(?:\s*([+-])\s*(.+))?", strip_parens(addr), re.S)
+    if not m:
+        return None
+    if not m.group(2):
+        return m.group(1), 0
+    k = int_const(m.group(3))
+    return None if k is None else (m.group(1), k if m.group(2) == "+" else -k)
+
+
+def track_copies(f: Function, g: ir.Graph, seeds: frozenset[tuple[str, str]],
+                 derive: Callable[[str, frozenset[tuple[str, str]]], str | None] | None = None,
+                 gen: Callable[[Node], set[tuple[str, str]]] | None = None) -> list[Any]:
+    """Forward dataflow of (variable, tag) facts: a variable keeps the tag of the value copied into it
+    (`x = y`, 64-bit casts allowed) and loses its tags when anything else writes it. `derive(rhs, state)` may give
+    a tag for other right-hand sides; `gen(node)` adds facts after any statement. Returns the facts before each
+    graph item (None where unreached)."""
+    loc = f.locals
+
+    def transfer(kind: str, n: Node | None, st: frozenset[tuple[str, str]]) -> frozenset[tuple[str, str]]:
+        if n is None or kind != "stmt":
+            return st
+        d, _u = ir.item_defs_uses(kind, n, loc)
+        written = {v for v in d if v != ir.MEM}
+        extra = gen(n) if gen is not None else set()
+        if not written and not extra:
+            return st
+        new = {fact for fact in st if fact[0] not in written} | extra
+        if n.kind == "assign" and n.a["op"] == "=" and re.fullmatch(r"[A-Za-z_]\w*", n.a["dst"]):
+            rhs = strip_casts(n.a["expr"])
+            tags = {t for v, t in st if v == rhs} if re.fullmatch(r"[A-Za-z_]\w*", rhs) else set()
+            if derive is not None and (t := derive(rhs, st)) is not None:
+                tags.add(t)
+            new |= {(n.a["dst"], t) for t in tags}
+        return frozenset(new)
+
+    def meet(xs: list[frozenset[tuple[str, str]]]) -> frozenset[tuple[str, str]]:
+        out = xs[0]
+        for x in xs[1:]:
+            out &= x
+        return out
+
+    return ir.forward(g, seeds, transfer, meet)
+
+
+def sanitize(name: str) -> str:
+    out = re.sub(r"\W+", "_", name.replace("::", "__")).strip("_")
+    return out if out and not out[0].isdigit() else "c_" + out
+
+
+def method_class(ctx: Ctx) -> str | None:
+    """The class of `this` (rdi at entry) for a recovered method, constructor or destructor."""
+    rec = (ctx.sym_map or {}).get(ctx.va) if ctx.va is not None else None
+    if not rec or rec.get("role") not in ("vtable_slot", "ctor", "dtor"):
+        return None
+    return rec.get("class_name") or None
+
+
+_LAYOUT_TYPES = {"vptr": "uint64_t", "i8": "uint8_t", "i16": "uint16_t", "i32": "uint32_t", "i64": "uint64_t",
+                 "f32": "float", "f64": "double"}
+
+
+def layout_members(fields: list[dict[str, Any]]) -> list[tuple[int, str, str]]:
+    """(offset, type, name) of the members a packed struct can give a recovered layout: no overlaps, no vectors."""
+    out: list[tuple[int, str, str]] = []
+    end = 0
+    for fd in sorted(fields, key=lambda x: int(x["offset"])):
+        off, ty = int(fd["offset"]), _LAYOUT_TYPES.get(fd.get("kind", ""))
+        if ty is None or off < end:
+            continue
+        out.append((off, ty, "vptr" if fd["kind"] == "vptr" else f"f_{off:x}"))
+        end = off + _SLOT_TYPES[ty]
+    return out
+
+
+def layout_struct(cls: str, members: list[tuple[int, str, str]]) -> list[str]:
+    name = f"{sanitize(cls)}_fields"
+    guard = f"SVM_FIELDS_{sanitize(cls)}"
+    body, at = [], 0
+    for off, ty, nm in members:
+        if off > at:
+            body.append(f"    uint8_t _pad_{at:x}[{off - at}];")
+        body.append(f"    {ty} {nm};  // +0x{off:x}")
+        at = off + _SLOT_TYPES[ty]
+    return [f"#ifndef {guard}", f"#define {guard}",
+            f"struct __attribute__((packed, may_alias)) {name} {{  // {cls}, recovered layout", *body, "};",
+            "#endif"]
+
+
+def _add_preamble(f: Function, lines: list[str]) -> None:
+    if lines[0] not in f.preamble:
+        f.preamble.extend(lines)
+
+
+def _this_facts(f: Function) -> tuple[ir.Graph, list[Any]]:
+    g = ir.graph(f.body)
+
+    def derive(rhs: str, st: frozenset[tuple[str, str]]) -> str | None:
+        m = re.fullmatch(r"svm::rd<uint64_t>\((.*)\)", rhs, re.S)
+        bo = base_offset(m.group(1)) if m else None
+        return "vptr" if bo and bo[1] == 0 and (bo[0], "this") in st else None
+
+    return g, track_copies(f, g, frozenset({("rdi", "this")}), derive)
+
+
+def field_names(f: Function, ctx: Ctx) -> None:
+    """Loads and stores through `this` (any register still holding rdi's entry value) at the offset of a recovered
+    field of the method's class, with that field's type -> `self->f_<off>` on a packed struct of the layout."""
+    cls = method_class(ctx)
+    members = layout_members((ctx.struct_layouts or {}).get(cls, [])) if cls else []
+    if not members:
+        return
+    by_off = {off: (ty, nm) for off, ty, nm in members}
+    g, facts = _this_facts(f)
+    count = 0
+
+    def rewrite(st: frozenset[tuple[str, str]]) -> Callable[[str], str]:
+        def fn(text: str) -> str:
+            nonlocal count
+            out, pos = [], 0
+            for a, b, m, arg in call_args(text, _RD_HEAD_RE):
+                bo = base_offset(arg)
+                if bo and (bo[0], "this") in st and by_off.get(bo[1], ("", ""))[0] == m.group(1):
+                    out += [text[pos:a], f"self->{by_off[bo[1]][1]}"]
+                    pos = b
+                    count += 1
+            return "".join(out) + text[pos:]
+        return fn
+
+    stores: list[tuple[Node, str]] = []
+    for i, (kind, n) in enumerate(g.items):
+        st = facts[i]
+        if n is None or kind == "nop" or st is None or not any(v == "this" for _x, v in st):
+            continue
+        if n.kind == "store" and (bo := base_offset(n.a["addr"])) and (bo[0], "this") in st \
+                and by_off.get(bo[1], ("", ""))[0] == n.a["ty"]:
+            n.a["value"] = rewrite(st)(n.a["value"])
+            stores.append((n, f"self->{by_off[bo[1]][1]}"))
+            continue
+        if n.kind in ("raw",) or n.kind in ("if", "dowhile", "switch", "branch") and kind != "test":
+            continue
+        map_text(n, rewrite(st))
+    for n, member in stores:
+        for holder, i, x in holders(f.body):
+            if x is n:
+                m = ir.node("expr", n.indent, expr=f"{member} = {n.a['value']}")
+                m.trail, m.va = n.trail, n.va
+                holder[i] = m
+                count += 1
+                break
+    if not count:
+        return
+    _add_preamble(f, layout_struct(cls, members))
+    at = prologue_len(f)
+    f.body[at:at] = [from_line(f"auto* const self = reinterpret_cast<{sanitize(cls)}_fields*>(rdi);", ir.INDENT)]
+    f.invalidate()
+    ctx.bump("fields_named", count)
+
+
+def _slot_names(slots: list[int | None], sym_map: dict[int, dict[str, Any]]) -> list[str]:
+    names: list[str] = []
+    for k, va in enumerate(slots):
+        sym = (sym_map.get(va) or {}).get("symbol", "") if va is not None else ""
+        short = re.sub(r"\(.*$", "", sym).rsplit("::", 1)[-1] if sym else ("pure" if va is None else f"vfunc_{k}")
+        nm = "dtor" if short.startswith("~") else sanitize(short) or f"vfunc_{k}"
+        names.append(nm if nm not in names else f"{nm}_{k}")
+    return names
+
+
+def virtual_calls(f: Function, ctx: Ctx) -> None:
+    """Loads from the vtable of `this` (`rd(rd(this) + 8*n)`) -> `rd(vptr + Class_vtable::<slot name>)`, the name
+    taken from the function the class's primary vtable holds at that slot."""
+    cls = method_class(ctx)
+    slots = ctx.vtables.get(cls) if cls else None
+    if not slots:
+        return
+    names = _slot_names(slots, ctx.sym_map or {})
+    vt = f"{sanitize(cls)}_vtable"
+    g, facts = _this_facts(f)
+    used: set[int] = set()
+
+    def rewrite(st: frozenset[tuple[str, str]]) -> Callable[[str], str]:
+        def fn(text: str) -> str:
+            out, pos = [], 0
+            for a, b, m, arg in call_args(text, _RD_HEAD_RE):
+                bo = base_offset(arg)
+                if m.group(1) == "uint64_t" and bo and (bo[0], "vptr") in st and bo[1] >= 0 and bo[1] % 8 == 0 \
+                        and bo[1] // 8 < len(names):
+                    out += [text[pos:a], f"svm::rd<uint64_t>({bo[0]} + {vt}::{names[bo[1] // 8]})"]
+                    pos = b
+                    used.add(bo[1] // 8)
+            return "".join(out) + text[pos:]
+        return fn
+
+    for i, (kind, n) in enumerate(g.items):
+        st = facts[i]
+        if n is None or kind == "nop" or st is None or not any(v == "vptr" for _x, v in st) or n.kind == "raw":
+            continue
+        if n.kind in ("if", "dowhile", "switch", "branch") and kind != "test":
+            continue
+        map_text(n, rewrite(st))
+    if not used:
+        return
+    consts = ", ".join(f"{nm} = 0x{8 * k:x}" for k, nm in enumerate(names))
+    _add_preamble(f, [f"#ifndef SVM_VTABLE_{sanitize(cls)}", f"#define SVM_VTABLE_{sanitize(cls)}",
+                      f"struct {vt} {{ static constexpr uint64_t {consts}; }};  // {cls}, recovered vtable slots",
+                      "#endif"])
+    f.invalidate()
+    ctx.bump("virtual_slots_named", len(used))
+
+
+# ---- switch recovery -----------------------------------------------------------------------------------------------
+_SW_EXPR_RE = re.compile(r"^([A-Za-z_]\w*) - svm::va\(0\)$")
+_CASE_RE = re.compile(r"^0x([0-9a-fA-F]+)ULL$")
+_VA_CONST_RE = re.compile(r"^svm::va\((0x[0-9a-fA-F]+|\d+)U?L?L?\)$")
+_JT_LOAD_RE = re.compile(r"svm::rd<u?int32_t>\(")
+
+
+def _add_block_base(n: Node, tvar: str) -> str | None:
+    """X for a flag block computing `tvar = tvar + X` (64-bit; flag lines allowed), or for `tvar += X`."""
+    if n.kind == "assign" and n.a["dst"] == tvar and n.a["op"] == "+=":
+        x = strip_casts(n.a["expr"])
+        return x if re.fullmatch(r"[A-Za-z_]\w*", x) else None
+    if n.kind != "block":
+        return None
+    ts = [line_text(_without_trail(c)) for c in _kids(n)]
+    core = [t for t in ts if not re.match(r"fl_\w+ = ", t)]
+    if len(core) != 4:
+        return None
+    ma = re.fullmatch(r"uint64_t _a = (?:static_cast<uint64_t>\()?(\w+)\)?;", core[0])
+    mb = re.fullmatch(r"uint64_t _b = (?:static_cast<uint64_t>\()?(\w+)\)?;", core[1])
+    ok = core[2] == "uint64_t _r = static_cast<uint64_t>(_a + _b);" and core[3] == f"{tvar} = static_cast<uint64_t>(_r);"
+    if not (ma and mb and ok):
+        return None
+    if ma.group(1) == tvar:
+        return mb.group(1)
+    return ma.group(1) if mb.group(1) == tvar else None
+
+
+def switch_recovery(f: Function, ctx: Ctx) -> None:
+    """`switch (t - svm::va(0)) { case <address>: goto L; ... }` over a table of 32-bit offsets
+    (`t = sext(rd<u32>(base + i*4)); t += base`, base a constant address in a read-only segment) ->
+    `switch (jt_<va>) { case 0: case 2: goto L; ... }` on the index i, with the entries read from the image. An
+    index past the entries read (they stop at the first one that is not a case) falls through to the original
+    switch, which stays after it."""
+    if ctx.read_image is None:
+        return
+    g = ir.graph(f.body)
+
+    def derive(rhs: str, _st: frozenset[tuple[str, str]]) -> str | None:
+        m = _VA_CONST_RE.match(rhs)
+        return f"va:{int(m.group(1), 0)}" if m else None
+
+    facts = track_copies(f, g, frozenset(), derive)
+    at = {id(n): i for i, (k, n) in enumerate(g.items) if n is not None and k != "nop"}
+    decls: list[str] = []
+    for holder, _i, sw in list(holders(f.body)):
+        if sw.kind != "switch" or not (m := _SW_EXPR_RE.match(sw.a["expr"])):
+            continue
+        tvar = m.group(1)
+        targets: dict[int, str] = {}
+        ok = True
+        for c in sw.body or []:
+            kids = [x for x in c.body or [] if x.kind != "blank"]
+            mc = _CASE_RE.match(c.a.get("value", "").replace("case ", "", 1).strip())
+            if c.kind == "case" and mc and len(kids) == 1 and kids[0].kind == "goto":
+                targets[int(mc.group(1), 16)] = kids[0].a["target"]
+            elif not (c.kind == "case" and c.a.get("value") == "default"):
+                ok = False
+        j = next(k for k, x in enumerate(holder) if x is sw)
+        prev = [x for x in holder[max(0, j - 4) : j] if x.kind not in ("blank", "comment")]
+        if not ok or not targets or len(prev) < 2:
+            continue
+        add, load = prev[-1], prev[-2]
+        base_var = _add_block_base(add, tvar)
+        if base_var is None or load.kind != "assign" or load.a["dst"] != tvar or load.a["op"] != "=" \
+                or id(load) not in at:
+            continue
+        loads = list(call_args(load.a["expr"], _JT_LOAD_RE))
+        if len(loads) != 1 or "static_cast<int32_t>(svm::rd" not in load.a["expr"].replace(" ", ""):
+            continue
+        mi = re.fullmatch(rf"{base_var}\s*\+\s*\(*\s*(\w+)\s*\*\s*4ULL\s*\)*", strip_parens(loads[0][3]))
+        st = facts[at[id(load)]] or frozenset()
+        table = next((int(t[3:]) for v, t in st if v == base_var and t.startswith("va:")), None)
+        if not mi or table is None or mi.group(1) == base_var:
+            continue
+        index: dict[int, str] = {}
+        for k in range(4096):
+            raw = ctx.read_image(table + 4 * k, 4)
+            if raw is None or len(raw) != 4:
+                break
+            tgt = (table + int.from_bytes(raw, "little", signed=True)) & 0xFFFFFFFFFFFFFFFF
+            if tgt not in targets:
+                break
+            index[k] = targets[tgt]
+        if not index:
+            continue
+        name = f"jt_{(sw.va if sw.va is not None else table):x}"
+        by_label: dict[str, list[int]] = {}
+        for k, lab in index.items():
+            by_label.setdefault(lab, []).append(k)
+        ind = sw.indent + ir.INDENT
+        cases = [ir.node("case", ind, value=": ".join(f"case {k}" for k in ks), body=[ir.node("goto", target=lab)])
+                 for lab, ks in sorted(by_label.items(), key=lambda kv: kv[1][0])]
+        # every case jumps away, so an index without one falls through to the original switch
+        holder.insert(j, ir.node("switch", sw.indent, expr=name, body=cases))
+        k_load = next(k for k, x in enumerate(holder) if x is load)
+        holder.insert(k_load, from_line(f"{name} = {mi.group(1)};", load.indent))
+        decls.append(name)
+    if not decls:
+        return
+    at_p = prologue_len(f)
+    f.body[at_p:at_p] = [from_line(f"uint64_t {', '.join(d + ' = 0' for d in decls)};", ir.INDENT)]
+    f.invalidate()
+    ctx.bump("switches_recovered", len(decls))
+
+
+# ---- call-argument typing ------------------------------------------------------------------------------------------
+_YMM_READ_RE = re.compile(r"\bymm\[(\d)\]\.lo\.(f32|f64)\(")
+
+
+_XMM_IN_RE = re.compile(r"^ymm\[(\d)\]\.lo = svm::Xmm::from_ps\((a_xmm\d)\)$")
+
+
+def param_kinds(f: Function, used: Iterable[str]) -> tuple[dict[str, str], list[tuple[int, str, str]]]:
+    """For each read parameter: `ptr` (an integer parameter, or a copy of it, used as a load or store address),
+    `int` (any other integer parameter), `f32`/`f64` (an XMM parameter only read as a scalar of that width), `vec`
+    (any other XMM parameter) or `stk` (a stack word). Also returns the flows (callee VA, callee parameter, own
+    integer parameter) of parameters passed unchanged to a direct callee, so a pointer kind can propagate."""
+    g = ir.graph(f.body)
+
+    def gen(n: Node) -> set[tuple[str, str]]:
+        m = _XMM_IN_RE.match(line_text(_without_trail(n))[:-1]) if n.kind == "assign" else None
+        return {(f"ymm_{m.group(1)}", m.group(2))} if m else set()
+
+    facts = track_copies(f, g, frozenset((x, x) for x in GPR_PARAMS), gen=gen)
+    ptr: set[str] = set()
+    fp: dict[str, set[str]] = {}
+    flows: list[tuple[int, str, str]] = []
+    for i, (kind, n) in enumerate(g.items):
+        st = facts[i]
+        if n is None or kind == "nop" or not st:
+            continue
+        text = " ".join(n.text_fields()) if kind != "test" else (n.a["expr"] if n.kind == "switch" else n.a["cond"])
+        addrs = [arg for _a, _b, _m, arg in call_args(text, _RD_HEAD_RE)]
+        if n.kind == "store" and kind == "stmt":
+            addrs.append(n.a["addr"])
+        for addr in addrs:
+            if mb := re.match(r"\(*\s*([A-Za-z_]\w*)", addr):
+                ptr |= {t for v, t in st if v == mb.group(1) and t in GPR_PARAMS}
+        for mk in _YMM_READ_RE.finditer(text):
+            for v, t in st:
+                if v == f"ymm_{mk.group(1)}":
+                    fp.setdefault(t, set()).add(mk.group(2))
+        for mv in re.finditer(r"\bymm\[(\d)\](?!\.lo\.f(?:32|64)\()", text):
+            for v, t in st:
+                if v == f"ymm_{mv.group(1)}":
+                    fp.setdefault(t, set()).add("vec")
+        for _a, _b, mc, args in call_args(text, _DIRECT_CALL_RE):
+            parts = ir.split_top(args, ",")
+            names = signature_names(len(parts))
+            for name, arg in zip(names or (), parts):
+                x = strip_casts(arg)
+                if name in GPR_PARAMS and re.fullmatch(r"[A-Za-z_]\w*", x):
+                    flows += [(int(mc.group(1), 16), name, t) for v, t in st if v == x and t in GPR_PARAMS]
+    out: dict[str, str] = {}
+    for x in sorted(used):
+        if x.startswith("a_stk"):
+            out[x] = "stk"
+        elif x.startswith("a_xmm"):
+            got = fp.get(x, set())
+            out[x] = next(iter(got)) if len(got) == 1 and "vec" not in got else "vec"
+        else:
+            out[x] = "ptr" if x in ptr else "int"
+    return out, flows
+
+
+def call_arg_types(f: Function, ctx: Ctx) -> None:
+    """At direct calls whose callee has typed parameters, each argument the callee reads is marked with its kind:
+    `/*ptr*/ rdi`, `/*int*/ rsi`, `/*f64*/ ymm[0].lo.ps()`."""
+    typed = {va: k for va, k in ctx.summaries.items() if isinstance(k, dict)}
+    if not typed:
+        return
+    count = 0
+
+    def fn(text: str) -> str:
+        nonlocal count
+        out, pos = [], 0
+        for a, b, m, args in call_args(text, _DIRECT_CALL_RE):
+            kinds = typed.get(int(m.group(1), 16))
+            parts = ir.split_top(args, ",")
+            names = signature_names(len(parts))
+            if kinds is None or names is None or "/*" in args:
+                continue
+            new = []
+            for name, arg in zip(names, parts):
+                arg_s = arg.strip()
+                if name in kinds and kinds[name] != "stk" and not _ZERO_ARG_RE.match(arg_s):
+                    new.append(f"/*{kinds[name]}*/ {arg_s}")
+                    count += 1
+                else:
+                    new.append(arg_s)
+            out += [text[pos:a], text[a : a + len(m.group(0))] + ", ".join(new) + ")"]
+            pos = b
+        return "".join(out) + text[pos:]
+
+    for top in f.body:
+        for n in top.walk():
+            if n.kind != "raw" and any(_DIRECT_CALL_RE.search(t) for t in n.text_fields()):
+                map_text(n, fn)
+    f.invalidate()
+    ctx.bump("call_args_typed", count)
+
+
 PASS_FUNCS: dict[str, Callable[[Function, Ctx], None]] = {
     "direct_callee_fusion": direct_callee_fusion, "div8_helpers": div8_helpers, "dead_flags": dead_flags,
     "unused_temps": unused_temps, "fallthrough_gotos": fallthrough_gotos, "dead_labels": dead_labels,
@@ -1049,12 +1477,13 @@ PASS_FUNCS: dict[str, Callable[[Function, Ctx], None]] = {
     "condition_fusion": condition_fusion, "do_while_loops": do_while_loops, "cast_cleanup": cast_cleanup,
     "stack_frame_elision": stack_frame_elision, "unused_locals": unused_locals, "musttail": musttail,
     "symbol_comments": symbol_comments, "stack_slots": stack_slots, "dead_stores": dead_stores,
-    "param_recovery": param_recovery,
+    "param_recovery": param_recovery, "field_names": field_names, "virtual_calls": virtual_calls,
+    "switch_recovery": switch_recovery, "call_arg_types": call_arg_types,
 }
 # dead_labels runs again once structuring has consumed labels.
 PIPELINE: tuple[str, ...] = (
     "direct_callee_fusion", "div8_helpers", "dead_flags", "unused_temps", "fallthrough_gotos", "dead_labels",
     "if_else_diamonds", "forward_skip_ifs", "dead_labels", "identity_folding", "condition_fusion", "do_while_loops",
-    "cast_cleanup", "param_recovery", "stack_slots", "dead_stores", "stack_frame_elision", "unused_locals", "musttail",
-    "symbol_comments",
+    "cast_cleanup", "switch_recovery", "param_recovery", "stack_slots", "dead_stores", "stack_frame_elision",
+    "unused_locals", "virtual_calls", "field_names", "musttail", "symbol_comments", "call_arg_types",
 )

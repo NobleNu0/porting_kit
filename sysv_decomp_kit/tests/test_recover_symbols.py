@@ -77,3 +77,47 @@ def test_deobfuscation_uses_the_names(recovered):
     fmap, layouts = _load_recovered_syms()
     va = int(by_symbol(recovered)["zoo::Dog::vfunc_2"]["va"], 16)
     assert fmap[va]["class_name"] == "zoo::Dog" and "zoo::Dog" in layouts
+
+
+def test_fields_and_slots_are_named_in_a_proven_build(recovered, tmp_path):
+    """fuse --deobfuscate diff on the stripped library: constructors and methods use the recovered layouts
+    (`self->vptr`, `self->f_<off>`), and the host still matches the library."""
+    import os
+    import subprocess
+    import sys
+
+    import hostbuild as hb
+    from conftest import KIT_ROOT
+    from test_fuse_standalone import HOST_MAIN, _argv, _call_library
+
+    from sysvmatch import fuse, guest_bundle
+    from sysvmatch import target as T
+
+    t = T.get_target()
+    import sqlite3
+
+    con = sqlite3.connect(t.db_path)
+    funcs = {name: va for va, name in con.execute("SELECT va, name FROM functions")}
+    con.close()
+    work = t.elf_path.parent
+    (work / "all.txt").write_text("".join(f"{v:08x}\n" for v in funcs.values()), encoding="utf-8")
+    env = dict(os.environ, SYSVMATCH_TARGET=str(t.source), PYTHONPATH=str(KIT_ROOT))
+    res = subprocess.run([sys.executable, "-m", "sysvmatch.lift_complete", "--va-file", str(work / "all.txt"),
+                          "--out-dir", "shards/complete_unverified", "--workers", "4"], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    calls = [("w", "zoo_run", (k, 0, 0)) for k in (0, 3, 7)]
+    ref = _call_library(t, calls)
+    out = tmp_path / "host"
+    fr = fuse.fuse(complete=True, out_dir=out, jobs=4, deobfuscate="diff")
+    d = fr.manifest["deobfuscation"]
+    assert d["fail"] == 0, [f for f in d["functions"] if f["status"] == "fail"]
+    shipped = "".join(p.read_text("utf-8") for p in (out / "src").rglob("*.cpp"))
+    assert "struct __attribute__((packed, may_alias)) zoo__Dog_fields {" in shipped and "self->f_" in shipped
+    # what ships passed the gate; field naming was never quarantined
+    assert "field_names" not in d["quarantined"], d["functions"]
+    bundle = out / "svm_guest_data.bin"
+    assert guest_bundle.main(["--complete", "--out", str(bundle), "--report", str(out / "g.json")]) == 0
+    exe = hb.link(out, [*fr.objects, *hb.compile_units(out, {"host_main": HOST_MAIN})], "host", (*fr.link_args, "-ldl"))
+    run = subprocess.run([str(exe), str(bundle), *_argv(funcs, calls)], capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.split("\n")[1:-1] == ref

@@ -348,6 +348,28 @@ These passes change object code, so tier `obj` quarantines them almost everywher
 summary is an analysis of lifted bodies, not checked by the gate: the caller's check mocks its callees, and the
 mocks compare only the argument registers the original caller wrote.
 
+**Status of 3 to 6: done** (`field_names`, `virtual_calls`, `switch_recovery`, `call_arg_types`). 2.5 is
+complete.
+
+- A forward copy analysis tracks which locals hold `this` (rdi's value at entry) and its vtable pointer.
+- `field_names`: in a recovered method, constructor or destructor, loads and stores through `this` at a field of
+  its class's layout, with the field's type, become `self->f_<off>` (`self->vptr`). `self` points to a packed,
+  `may_alias` struct of the layout. The struct is emitted once per file, under an `#ifndef` guard, before the
+  function.
+- `virtual_calls`: a load from `this`'s vtable at slot k becomes `rd(vptr + Class_vtable::<name>)`. The name is
+  the recovered symbol of slot k in the class's primary vtable (`speak`, `dtor`, `vfunc_3`). Only `this` has a
+  known class; other objects keep their offsets.
+- `switch_recovery`: a switch over the target addresses of a table of 32-bit relative offsets (the usual
+  position-independent form) gets a switch on the table index in front of it. The entries are read from the
+  image, only inside a segment that is not writable, up to the first entry that is not a case. An index past
+  them falls through to the original switch, which stays, so the rewrite holds even without a bounds check.
+- `call_arg_types`: `typed_summaries` gives each parameter in a callee summary a kind: `ptr` (dereferenced, or
+  passed unchanged to a `ptr` parameter, to a fixpoint), `int`, `f32`/`f64` (an XMM read only as that scalar) or
+  `vec`. Direct calls mark each argument the callee reads: `f(/*ptr*/ rdi, /*int*/ rsi, ...)`. Comments only.
+- Tests: each pass alone on a body it must change and one it must leave alone (`test_deobf_passes`); `fuse
+  --deobfuscate diff` proves the jump-table rewrite in `dispatch` (`test_fuse_standalone`), and field naming in
+  the stripped RTTI library, whose fused host still matches it (`test_recover_symbols`).
+
 ### 2.6 Symbol and type recovery (M)
 
 The kit consumes `recovered_symbols.json` (function names and struct layouts) but cannot produce it.
@@ -372,9 +394,9 @@ functions. `tests/test_recover_symbols.py` recovers a stripped, hidden-visibilit
 - In a build of the synthetic corpus, every de-obfuscated body has `obj_identical`, SMT or differential
   evidence, or was replaced by its raw body. `deobf_unproven` is zero. **Met** in tier `diff`
   (`test_fuse_standalone`). On that corpus tier `diff` reports no `fail` or `unproven` function (`test_diff_tier_proves_what_object_identity_cannot`).
-  Tier `obj` reports no `fail`; it quarantines the passes that change object code (stack slots, frame elision)
-  in most functions, and leaves unproven a function whose only change is zeroed call arguments (a tail call).
-  That function ships raw.
+  Tier `obj` reports no `fail`; it quarantines the passes that change object code (stack slots, frame elision,
+  zeroed call arguments, jump-table switches) in most functions. A function left with no pass that keeps its
+  object code is unproven and ships raw.
 - A deliberately wrong pass is caught, attributed to itself, and quarantined, in a test. **Met**
   (`test_deobf_gate`).
 - A synthetic C++ ELF with RTTI gets its class and method names recovered. **Met** (`test_recover_symbols`).

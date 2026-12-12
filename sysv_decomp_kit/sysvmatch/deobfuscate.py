@@ -9,7 +9,7 @@ import sqlite3
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from sysvmatch import target as _T
 from sysvmatch.elf_obj import compile_sysv_obj, ensure_runtime_pch, parse_and_relocate_elf_obj
@@ -28,6 +28,59 @@ from sysvmatch.verify import _elf_va_to_off, _run_case_with_repair
 
 _FUNC_HDR_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+svm_va_([0-9a-fA-F]{8})\s*\(')
 _EXTERN_CALLEE_DECL_RE = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+__svm_va_([0-9a-fA-F]{8})\s*\(([^)]*)\)(?:\s*__attribute__\(\([^)]*\)\))?\s*;\s*$')
+
+
+_VT_CACHE: dict[Any, dict[str, list[int | None]]] = {}
+_IMG_CACHE: dict[Any, Callable[[int, int], bytes | None]] = {}
+
+
+def _recovered_vtables() -> dict[str, list[int | None]]:
+    """Class -> the slots (function VAs) of its primary vtable, from the active target's recovered symbols."""
+    t = _T.try_get_target()
+    path = t.recovered_symbols if t is not None else None
+    if path is None or not path.exists():
+        return {}
+    key = (str(path), path.stat().st_mtime_ns)
+    if key not in _VT_CACHE:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        out: dict[str, list[int | None]] = {}
+        for cls, rec in doc.get("classes", {}).items():
+            prim = [v for v in rec.get("vtables", []) if int(v.get("offset_to_top", 0)) == 0]
+            if prim:
+                out[cls] = [int(x, 16) if isinstance(x, str) else x for x in prim[0].get("slots", [])]
+        _VT_CACHE.clear()
+        _VT_CACHE[key] = out
+    return _VT_CACHE[key]
+
+
+def _read_only_image() -> Callable[[int, int], bytes | None] | None:
+    """(va, size) -> the active target's bytes there, only inside a loadable segment that is not writable."""
+    t = _T.try_get_target()
+    if t is None:
+        return None
+    try:
+        st = t.elf_path.stat()
+        key = (str(t.elf_path), st.st_mtime_ns, st.st_size)  # the file as it is now (a target may be rebuilt)
+        if key in _IMG_CACHE:
+            return _IMG_CACHE[key]
+        elf = t.elf_path.read_bytes()
+        every = _T.read_load_segments(elf)
+        segs = [sg for sg in every if not sg.flags & 2]  # PF_W
+        base = every[0].vaddr if every else 0  # Target.base_vaddr
+    except (OSError, ValueError):
+        return None
+
+    def read(va: int, size: int) -> bytes | None:
+        a = va + base
+        for sg in segs:
+            if sg.vaddr <= a and a + size <= sg.vaddr + sg.filesz:
+                off = sg.offset + a - sg.vaddr
+                return elf[off : off + size]
+        return None
+
+    _IMG_CACHE.clear()
+    _IMG_CACHE[key] = read
+    return read
 
 
 def _load_recovered_syms() -> tuple[dict[int, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -65,13 +118,21 @@ PASSES: tuple[Pass, ...] = (
     Pass("condition_fusion", 2, ("fused_conditions",), "a cmp/test flag block feeding one `if (fl_..)` -> one condition"),
     Pass("do_while_loops", 2, ("structured_loops",), "`L: B if (c) goto L;` -> do-while"),
     Pass("cast_cleanup", 2, (), "redundant casts, offset formatting, double parentheses"),
+    Pass("switch_recovery", 1, ("switches_recovered",),
+         "jump-table switches on addresses -> switches on the table index (entries read from the read-only image)"),
     Pass("param_recovery", 1, ("call_args_zeroed",), "zeros for the arguments a direct callee never reads (callee summaries)"),
     Pass("stack_slots", 1, ("stack_slots_promoted",), "simulated stack slots -> named locals when no stack address escapes"),
     Pass("dead_stores", 1, ("dead_stores_removed",), "assignments to locals no path reads (pure right-hand side)"),
     Pass("stack_frame_elision", 2, ("stack_frames_elided",), "the simulated stack frame when nothing reads it"),
     Pass("unused_locals", 2, ("unused_locals_pruned",), "unused flag, YMM and callee-saved register locals"),
+    Pass("virtual_calls", 1, ("virtual_slots_named",),
+         "loads from the vtable of `this` -> named slot constants of its recovered class"),
+    Pass("field_names", 1, ("fields_named",),
+         "loads and stores through `this` at recovered field offsets -> members of a packed struct of the layout"),
     Pass("musttail", 2, ("musttail_annotated",), "SVM_MUSTTAIL on signature-matching indirect tail calls; callee name comments"),
     Pass("symbol_comments", 3, (), "recovered symbol, role and struct-field comments"),
+    Pass("call_arg_types", 1, ("call_args_typed",),
+         "`/*ptr*/`, `/*int*/`, `/*f32*/`... before each argument a direct callee reads (typed callee summaries)"),
 )
 PASS_NAMES: tuple[str, ...] = tuple(p.name for p in PASSES)
 ALL_PASSES: frozenset[str] = frozenset(PASS_NAMES)
@@ -90,13 +151,18 @@ def deobfuscate_function_cpp(
     disabled: frozenset[str] = frozenset(),
     applied: list[str] | None = None,
     fuse_vas: dict[int, str] | None = None,
-    summaries: dict[int, frozenset[str]] | None = None,
+    summaries: dict[int, Any] | None = None,
+    vtables: dict[str, list[int | None]] | None = None,
+    read_image: Callable[[int, int], bytes | None] | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Apply the passes (sysvmatch.ir_passes, on the statement-level IR) to one lifted C++20 function.
 
     `disabled`: pass names (PASSES) to skip. `applied`: if given, receives the names of passes that changed the text.
     `fuse_vas`: callee VA -> definition name, for direct_callee_fusion. `summaries`: callee VA -> the parameters
-    it reads (`callee_summaries`), for param_recovery."""
+    it reads (`callee_summaries`, a set, or `typed_summaries`, parameter -> kind), for param_recovery and
+    call_arg_types. `vtables`: class -> primary vtable slots, for virtual_calls (default: the target's recovered
+    symbols). `read_image`: (va, size) -> bytes of the target's read-only segments, for switch_recovery (default:
+    the active target's)."""
     from sysvmatch import ir, ir_passes
 
     stats = {k: 0 for k in _FUNC_STATS}
@@ -104,7 +170,9 @@ def deobfuscate_function_cpp(
     f = ir.parse_function(cpp)
     if va is None:
         va = f.va
-    ctx = ir_passes.Ctx(stats, va, sym_map, struct_layouts, dict(fuse_vas or {}), dict(summaries or {}))
+    ctx = ir_passes.Ctx(stats, va, sym_map, struct_layouts, dict(fuse_vas or {}), dict(summaries or {}),
+                        _recovered_vtables() if vtables is None else vtables,
+                        _read_only_image() if read_image is None else read_image)
     text = ir.print_function(f)
     for name in ir_passes.PIPELINE:
         if name in disabled:
@@ -135,6 +203,7 @@ _FUNC_STATS = (
     "dead_flags_removed", "unused_locals_pruned", "fallthrough_gotos_removed", "dead_labels_removed", "structured_ifs",
     "structured_if_else", "structured_loops", "fused_conditions", "stack_frames_elided", "musttail_annotated",
     "folded_identities", "direct_callees_fused", "stack_slots_promoted", "dead_stores_removed", "call_args_zeroed",
+    "switches_recovered", "virtual_slots_named", "fields_named", "call_args_typed",
     "lines_before",
     "lines_after",
 )
@@ -207,6 +276,31 @@ def callee_summaries(shard_texts: Iterable[str], only: Iterable[int] | None = No
     return summ
 
 
+def typed_summaries(shard_texts: Iterable[str], summaries: dict[int, frozenset[str]]) -> dict[int, dict[str, str]]:
+    """`summaries` (callee_summaries) with each read parameter's kind (sysvmatch.ir_passes.param_kinds): a
+    parameter passed unchanged to a callee parameter of kind `ptr` is a `ptr` too (to a fixpoint)."""
+    from sysvmatch import ir, ir_passes
+
+    kinds: dict[int, dict[str, str]] = {}
+    flows: list[tuple[int, int, str, str]] = []
+    for text in shard_texts:
+        lines = text.splitlines()
+        for va, si, ej in shard_function_spans(lines):
+            if va not in summaries or va in kinds:
+                continue
+            k, fl = ir_passes.param_kinds(ir.parse_function("\n".join(lines[si : ej + 1]) + "\n"), summaries[va])
+            kinds[va] = k
+            flows += [(va, callee, cp, own) for callee, cp, own in fl]
+    changed = True
+    while changed:
+        changed = False
+        for va, callee, cp, own in flows:
+            if kinds.get(callee, {}).get(cp) == "ptr" and kinds[va].get(own) == "int":
+                kinds[va][own] = "ptr"
+                changed = True
+    return kinds
+
+
 def deobfuscate_shard_cpp(
     shard_text: str,
     sym_map: dict[int, dict[str, Any]] | None = None,
@@ -214,8 +308,10 @@ def deobfuscate_shard_cpp(
     direct_callee_map: dict[int, tuple[str, str, int]] | None = None,
     disabled_by_va: dict[int, frozenset[str]] | None = None,
     applied_by_va: dict[int, list[str]] | None = None,
-    summaries: dict[int, frozenset[str]] | None = None,
+    summaries: dict[int, Any] | None = None,
     memo: dict | None = None,
+    vtables: dict[str, list[int | None]] | None = None,
+    read_image: Callable[[int, int], bytes | None] | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Apply the passes to every function in a multi-function shard .cpp file.
 
@@ -280,7 +376,7 @@ def deobfuscate_shard_cpp(
             else:
                 deob_fn, st = deobfuscate_function_cpp(fn_src, va=fva, sym_map=sym_map, struct_layouts=struct_layouts,
                                                        disabled=dis, applied=app, fuse_vas=fuse_vas,
-                                                       summaries=summaries)
+                                                       summaries=summaries, vtables=vtables, read_image=read_image)
                 if memo is not None:
                     memo[key] = (deob_fn, st, tuple(app))
             if applied_by_va is not None:

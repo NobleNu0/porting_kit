@@ -66,7 +66,42 @@ TAIL = ("    return reinterpret_cast<uint64_t(SVM_SYSV_ABI *)(" + ARGS18 + ")>(s
         "ymm[3].lo.ps(), ymm[4].lo.ps(), ymm[5].lo.ps(), ymm[6].lo.ps(), ymm[7].lo.ps());\n")
 
 SYMS = {0x1000: {"symbol": "Bag::push", "role": "method", "source": "rtti", "class_name": "Bag"}}
-SUMMARIES = {0x2000: frozenset({"rdi", "a_xmm1"})}
+SUMMARIES = {0x2000: {"rdi": "ptr", "a_xmm1": "f32"}}  # typed: param_recovery needs only the names
+# A method of a recovered class, for field_names and virtual_calls.
+CLASS_SYMS = {0x1000: {"symbol": "Bag::push", "role": "vtable_slot", "source": "rtti", "class_name": "Bag", "slot": 0},
+              0x3000: {"symbol": "Bag::size", "role": "vtable_slot", "source": "rtti", "class_name": "Bag", "slot": 1}}
+LAYOUTS = {"Bag": [{"offset": 0, "size": 8, "kind": "vptr"}, {"offset": 8, "size": 4, "kind": "i32"},
+                   {"offset": 16, "size": 8, "kind": "f64"}]}
+VTABLES = {"Bag": [0x1000, 0x3000]}
+# A jump table at 0x2000: entries relative to it; the fourth is not a case.
+_JT = [0x1017 - 0x2000, 0x101C - 0x2000, 0x1017 - 0x2000, 0x7FFF]
+_JT_BYTES = b"".join(x.to_bytes(4, "little", signed=True) for x in _JT)
+
+
+def IMAGE(va: int, size: int) -> bytes | None:
+    return _JT_BYTES[va - 0x2000 : va - 0x2000 + size] if 0x2000 <= va and va + size <= 0x2000 + len(_JT_BYTES) else None
+
+
+def jump_table(base: str) -> str:
+    return fn(f"""    rax = static_cast<uint64_t>(static_cast<uint32_t>(rdi));
+    rcx = {base};
+    rax = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(svm::rd<uint32_t>((rcx + (rax * 4ULL))))));
+    {{ uint64_t _a = rax; uint64_t _b = rcx;
+      uint64_t _r = static_cast<uint64_t>(_a + _b);
+      fl_zf = (_r == 0);
+      rax = static_cast<uint64_t>(_r);
+    }}
+    switch (rax - svm::va(0)) {{
+        case 0x00001017ULL: goto L_a;
+        case 0x0000101CULL: goto L_b;
+        default: SVM_LIFT_FAULT(SVM_FAULT_SWITCH, 0x00001015ULL, rax - svm::va(0));
+    }}
+L_a:;
+    return 1ULL;
+L_b:;
+    return 2ULL;
+""")
+
 
 # pass -> (body it must change, a check on the result, body it must leave alone[, sym_map])
 CASES = {
@@ -167,6 +202,33 @@ CASES = {
         fn("    rcx = rdi + 1ULL;\n    ymm[3].lo = svm::Xmm::from_ps(a_xmm0);\n    rax = rcx + ymm[3].lo.u64();\n"
            "    return rax;\n"),
     ),
+    "switch_recovery": (
+        jump_table("static_cast<uint64_t>(svm::va(0x00002000ULL))"),
+        lambda out: "uint64_t jt_2000 = 0;" in out and "jt_2000 = rax;\n    rax = static_cast" in out
+        and "switch (jt_2000) {\n        case 0: case 2: goto L_a;\n        case 1: goto L_b;\n    }\n"
+            "    switch (rax - svm::va(0)) {" in out,  # an index past the entries read keeps the original switch
+        jump_table("rsi"),
+    ),
+    "field_names": (
+        fn("    rax = svm::rd<uint32_t>(rdi + 8ULL);\n    rbx = rdi;\n"
+           "    svm::wr<double>(rbx + 16ULL, svm::rd<double>(rbx + 16ULL) + 1.0);\n    return rax;\n"),
+        lambda out: "struct __attribute__((packed, may_alias)) Bag_fields {" in out and "    uint32_t f_8;  // +0x8" in out
+        and "auto* const self = reinterpret_cast<Bag_fields*>(rdi);" in out and "rax = self->f_8;" in out
+        and "self->f_10 = self->f_10 + 1.0;" in out,
+        fn("    rax = svm::rd<uint64_t>(rdi + 8ULL);\n    rdi = rsi;\n    rax += svm::rd<uint32_t>(rdi + 8ULL);\n"
+           "    return rax;\n"),
+    ),
+    "virtual_calls": (
+        fn("    rax = svm::rd<uint64_t>(rdi);\n    rax = svm::rd<uint64_t>(rax + 8ULL);\n    return rax;\n"),
+        lambda out: "rax = svm::rd<uint64_t>(rax + Bag_vtable::size);" in out
+        and "struct Bag_vtable { static constexpr uint64_t push = 0x0, size = 0x8; };" in out,
+        fn("    rax = svm::rd<uint64_t>(rsi);\n    rax = svm::rd<uint64_t>(rax + 8ULL);\n    return rax;\n"),
+    ),
+    "call_arg_types": (
+        fn(f"    rax = {call(0x2000)};\n    return rax;\n"),
+        lambda out: "__svm_va_00002000(/*ptr*/ rdi, rsi," in out and "/*f32*/ ymm[1].lo.ps(), ymm[2]" in out,
+        fn(f"    rax = {call(0x3000)};\n    return rax;\n"),
+    ),
     "div8_helpers": (
         fn('    { uint16_t _ax = rax; uint8_t _dv = rcx;\n      __asm__("divb %[d]" : "+&a"(_ax) : [d] "q"(_dv) : "cc");\n      rax = _ax; }\n    return rax;\n'),
         lambda out: "_ax = svm::udiv8(_ax, _dv);" in out and "__asm__" not in out,
@@ -186,7 +248,8 @@ def _only(name: str, text: str, sym_map=None):
     from sysvmatch.deobfuscate import ALL_PASSES, deobfuscate_shard_cpp
 
     applied: dict[int, list[str]] = {}
-    out, _st = deobfuscate_shard_cpp(text, sym_map=sym_map, direct_callee_map=FUSION_MAP, summaries=SUMMARIES,
+    out, _st = deobfuscate_shard_cpp(text, sym_map=sym_map, struct_layouts=LAYOUTS, direct_callee_map=FUSION_MAP,
+                                     summaries=SUMMARIES, vtables=VTABLES, read_image=IMAGE,
                                      disabled_by_va={0x1000: ALL_PASSES - {name}, 0x1100: ALL_PASSES - {name}},
                                      applied_by_va=applied)
     return out, applied
@@ -202,7 +265,7 @@ def test_every_pass_has_cases():
 def test_pass_alone(name):
     case = CASES[name]
     change, check, keep = case[0], case[1], case[2]
-    sym_map = SYMS if name == "symbol_comments" else None
+    sym_map = {"symbol_comments": SYMS, "field_names": CLASS_SYMS, "virtual_calls": CLASS_SYMS}.get(name)
     out, applied = _only(name, change, sym_map)
     assert applied[0x1000] == [name], (applied, out)
     assert check(out), out
@@ -243,6 +306,21 @@ def test_callee_summaries_reach_a_fixpoint():
     summ = callee_summaries([shard])
     assert summ == {0x2000: {"rdi"}, 0x1000: {"rdi"}, 0x3000: {"rdx"}, 0x4000: {"rdx"}, 0x5000: {"a_stk0"}}, summ
     assert callee_summaries([shard], only=[0x2000]) == {0x2000: {"rdi"}}
+
+
+def test_typed_summaries_propagate_pointers():
+    """A callee that dereferences rdi, adds rsi and reads xmm1 as a double; a caller that hands its own rdi on."""
+    from sysvmatch.deobfuscate import typed_summaries
+
+    ret = "    rsp += 8ULL;\n    return rax;\n"
+    shard = "".join([
+        fn(PROLOGUE + "    rax = svm::rd<uint64_t>(rdi + 8ULL) + rsi + static_cast<uint64_t>(ymm[1].lo.f64(0));\n"
+           + ret, 0x2000),
+        fn(PROLOGUE + f"    rbx = rdi;\n    rax = {call(0x2000, 'rbx, rsi, rdx, rcx, r8, r9, a_stk0, a_stk1, a_stk2, a_stk3')};\n"
+           + ret, 0x1000),
+    ])
+    kinds = typed_summaries([shard], {0x2000: frozenset({"rdi", "rsi", "a_xmm1"}), 0x1000: frozenset({"rdi", "rsi"})})
+    assert kinds == {0x2000: {"rdi": "ptr", "rsi": "int", "a_xmm1": "f64"}, 0x1000: {"rdi": "ptr", "rsi": "int"}}, kinds
 
 
 def test_all_passes_disabled_is_the_identity():

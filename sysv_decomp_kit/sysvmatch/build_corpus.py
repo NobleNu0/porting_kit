@@ -956,8 +956,9 @@ def _init_deobf_worker(
     global _DEOBF_SYMS, _DEOBF_DIRECT_MAP, _DEOBF_CODEPTR_VAS, _DEOBF_SUPERSEDED_VAS, _DEOBF_DEF_NSTK, _DEOBF_GATE
     global _DEOBF_SUMMARIES
     sp = Path(summaries_path) if summaries_path else None
-    _DEOBF_SUMMARIES = ({int(k, 16): frozenset(v) for k, v in json.loads(sp.read_text("utf-8")).items()}
-                        if sp is not None and sp.exists() else None)
+    # parameter -> kind (an older file: a list of parameters)
+    _DEOBF_SUMMARIES = ({int(k, 16): (dict(v) if isinstance(v, dict) else frozenset(v))
+                         for k, v in json.loads(sp.read_text("utf-8")).items()} if sp is not None and sp.exists() else None)
     _DEOBF_SYMS = _load_recovered_syms()
     p = Path(direct_map_path)
     if p.exists():
@@ -1549,7 +1550,7 @@ def main() -> None:
             encoding="utf-8",
         )
         # Parameter summaries for direct callees only: a runtime hook may replace a body with code that reads more.
-        from sysvmatch.deobfuscate import callee_summaries
+        from sysvmatch.deobfuscate import callee_summaries, typed_summaries
 
         summaries_path = out_build_dir / "callee_summaries.json"
         def built_text(sp: Path) -> str:  # as the workers see it: an override supersedes the stale definition
@@ -1558,10 +1559,10 @@ def main() -> None:
                 txt = strip_superseded_defs(txt, frozenset(superseded_vas))[0]
             return txt
 
-        summ = callee_summaries((built_text(sp) for sp in shards),
-                                only=[k for k in def_sig_by_va if k not in runtime_hook_vas])
-        summaries_path.write_text(json.dumps({f"0x{k:x}": sorted(v) for k, v in sorted(summ.items())}) + "\n",
-                                  encoding="utf-8")
+        texts = [built_text(sp) for sp in shards]
+        summ = typed_summaries(texts, callee_summaries(texts, only=[k for k in def_sig_by_va if k not in runtime_hook_vas]))
+        summaries_path.write_text(json.dumps({f"0x{k:x}": dict(sorted(v.items())) for k, v in sorted(summ.items())})
+                                  + "\n", encoding="utf-8")
         deobf_paths = [DEOBF_DIR / sp.parent.name / sp.name for sp in shards]
         tasks = [(str(sp), str(dp), args.rebuild) for sp, dp in zip(shards, deobf_paths)]
         corpus_agg = {
