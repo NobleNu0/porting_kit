@@ -72,11 +72,28 @@ diff_win64_fast_v2 = diff_win64_fast
 diff_win64_fast_v1 = diff_win64_fast
 VERIFIED_STATUSES = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
-from x64match.support.abi import *
-from x64match.support.cfg_types import *
-from x64match.support.translators import *
-from x64match.support.seeding import *
-from x64match.support.concolic_helpers import *
+from x64match.support.abi import (
+    _ARG_GPR_ORDER_4, _ARG_GPR_SET_4, CALLEE_SAVED_GPRS, CALLER_SAVED_GPRS, _CFG_COV_IF_RE, _FLAG_PRESERVING_MNEMS,
+    FMA_MNEMS, get_chkstk_rvas, get_cov_va, get_image_base, GPR_TABLE, _IAT_WIN64_SIGS, ICALL_FNPTR_SLOT_BASE,
+    _INT_KIND_TO_W, is_pe_va, JCC_MAP, _JTBL_ARM_TAG_RE, _looks_like_jtbl_jmp, _PARITY_JCCS, _resolve_iat_thunk,
+    _resolve_root_path, _SCALAR_COMPAT_F32_MNEMS, _SCALAR_COMPAT_F64_MNEMS, _SCALAR_FALSE_DEP_OP1_MNEMS, _sext64,
+    _u64_lit, UINT_TYPES, _V10_JCC_TAIL_IF_RE, _V5_EXTRA_WRITE_ONLY_OP0, V5_SSE4A_EXCLUDES, _V5_WRITE_FULL_GPR_MNEMS,
+    V9_SUPPORTED_MNEMS, _vtable_slot_for_disp, _W_TO_INT_KIND, _WRITE_ONLY_OP0_2OP, _WRITE_ONLY_RAX_OPS, XMM_TABLE,
+    YMM_TABLE,
+)
+from x64match.support.cfg_types import (
+    BasicBlock, _BlockFlowState, _CfgPeProxy, _clone_flow_state, DagLiftedFunc, LiftError, _merge_ext_sigs,
+    _merge_flow_states, _merge_w_dicts, _merge_xmm_w_dicts, _RetryEntryXmm, _RetryForceXmmCallee, _RetrySelfSig,
+)
+from x64match.support.seeding import (
+    extract_v6_seeds,
+)
+from x64match.support.translators import (
+    _build_v9_enriched_rec, check_v10_hygiene, _collect_v10_exclusions, _collect_v10_predirty_vas, _disasm_insns_v9,
+    _extract_jtbl_disc_hint, _extract_v9_mutants, _filter_swisstable_dead_skip_empty_v13, _get_v9_worker_ctx,
+    _is_flags_preserving_mnem, _pack_compatible_chunks, _prune_same_flags_dead_edges_v13, _render_v5_cpp,
+    resolve_chunk_src_path, _rss_mb, _V13Translator,
+)
 from x64match.concolic import V23_COV_BYTES, materialize_v22_case, synthesize_v22_concolic_cases
 from x64match.smt_prover import (
     _WORKER_STATE,

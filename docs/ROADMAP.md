@@ -597,10 +597,19 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 
 **Order.** Each step keeps both end-to-end tests green.
 
-1. **Ledger, tiers, progress (S).** Smallest, and phase 1.1 touches them anyway.
+1. **Ledger, tiers, progress (S).** Smallest, and phase 1.1 touches them anyway. **Done.** `liftcore/` holds
+   the body kinds, both front ends' evidence kinds and their rank, the commit check (evidence, kill rate), the
+   provenance columns, the `verified_ledger.json` writer and the body-kind by evidence matrix. `sysvmatch.ledger`,
+   `sysvmatch.progress`, `x64match.ledger` and `x64match.progress` use it, so the PE ledger now records body kind,
+   evidence, reference and rewrite group as well, and `x64match progress` prints the same matrix. Each kit finds
+   `liftcore` next to it in a checkout; installed kits need `pip install -e liftcore`. The two ledgers keep their
+   own address and binary-hash columns (`va`/`bin_sha256`, `rva`/`pe_sha256`).
 2. **Clean up `x64match` (M).** Replace star imports with explicit ones; delete translator generations
    that nothing reaches. Measure reachability with coverage of the end-to-end test and of a larger
-   private corpus before deleting anything.
+   private corpus before deleting anything. **Star imports: done.** The 19 star imports in eight modules are
+   explicit imports of the names each module uses, traced to the module that defines them; the support
+   modules' `__all__` lists are gone, and CI runs pyflakes on `x64match`. **Translator generations: not
+   started.** It needs coverage of a larger private corpus, which CI does not have.
 3. **Fusion for PE (M).** `decomp_kit` output goes through the staged `build_corpus` (3.6), and
    `dx12_port_kit/tools/gen_link_artifacts.py` consumes the same dispatch manifest.
 4. **De-obfuscation for PE (M).** Needs the IR.

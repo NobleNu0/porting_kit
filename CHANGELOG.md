@@ -17,6 +17,20 @@ lines; each such change is listed here, and formats are documented in `sysv_deco
 - `fuse --portable` builds the runtime's portable paths (SIMDe, no inline assembly) for the host, so the code
   an ARM64 build compiles can be run and checked on x86-64.
 
+### liftcore (new)
+
+- The shared core of both kits (roadmap phase 4, step 1): body kinds, evidence tiers and their rank, the commit
+  check, the ledger's provenance columns, the `verified_ledger.json` writer and the provenance matrix. A checkout
+  needs no install; installed kits need `pip install -e liftcore`.
+- `verified_ledger.json` is written atomically by both kits, one row per line above 500 rows (the SysV kit used
+  to switch to a single dense line above 5,000).
+
+### decomp_kit (`x64match`)
+
+- The ledger records body kind, evidence, reference and rewrite group (columns added to existing databases), and
+  `x64match progress` prints the body-kind by evidence matrix.
+- Star imports replaced by explicit imports (roadmap phase 4, step 2); CI runs pyflakes on the package.
+
 ## 0.1.0 (2026-12-12)
 
 First tagged version. Roadmap phases 1 to 3 and items 2.1 to 2.6 are done; see `docs/ROADMAP.md` for each

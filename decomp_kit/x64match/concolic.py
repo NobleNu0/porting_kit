@@ -71,10 +71,27 @@ diff_win64_fast_v2 = diff_win64_fast
 diff_win64_fast_v1 = diff_win64_fast
 VERIFIED_STATUSES = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
-from x64match.support.abi import *
-from x64match.support.cfg_types import *
-from x64match.support.seeding import *
-from x64match.support.concolic_helpers import *
+from x64match.support.abi import (
+    get_chkstk_vas, get_cov_va, get_deep_heap_ptr_base, get_guest_entry_rsp, get_guest_rsp_init,
+    get_guest_stack_base, get_guest_stack_size, get_heap_base, get_image_base, get_leaf_node_base,
+    get_mock_stub_base, get_ow_range_ptr_base, get_tls_block0_base, get_tls_ptrs_base, GPR_TABLE, ICALL_SLOT_BASE,
+    ICALL_VTBL_SLOTS, is_known_sandbox_or_pe_va, _is_writable_rva, JCC_MAP, VCMP_MNEM_TO_KIND, XMM_TABLE, YMM_TABLE,
+)
+from x64match.support.cfg_types import (
+    inspect_callee_arity_v15,
+)
+from x64match.support.concolic_helpers import (
+    _apply_v10_asym_heap, _apply_v10_mk_overrides, _apply_v11_deep_heap, _ARG_GPR_4, _bv_msb, _bv_parity8,
+    _clear_sb_coff_tags, _cmp_float_cc, _collect_var_names, _compute_v9_cov_target, _disasm_at,
+    _extra_polish_candidates_v11, _extract_v11_deep_skip, _f32_ftz, _f64_ftz, _get_pe_mem_meta, GUEST_RET_SENTINEL,
+    HEAP_SIZE, materialize_v9_case, _mock_key, _norm_cc, _OUT_FLOATS_M5, _out_ptrs_m1, _pack_f32_ftz, _pack_f64_ftz,
+    PathEvent, _pe_has_swisstable, _POPCNT_LUT, _rebuild_mock, _rec_has_tls, _select_v9_cases, _SENTINEL_GPRS, _sext,
+    _SHIFT_OP, _shift_v10_heap, _stack_fault_zero_target, _starter_genomes, _starter_genomes_v10, SwitchEvent, _u128,
+    _u256, _u64, _V11_TLS_RICH_BYTES,
+)
+from x64match.support.seeding import (
+    _effective_deref_args,
+)
 _v15_arity = inspect_callee_arity_v15
 
 

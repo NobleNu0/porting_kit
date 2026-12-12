@@ -77,9 +77,12 @@ jobs:
       - name: Install toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld llvm
       - name: Install Python dependencies
-        run: python -m pip install -r decomp_kit/requirements.txt
-      - name: No undefined globals (star imports hide them from linters)
-        run: python -u decomp_kit/tests/test_no_undefined_globals.py
+        run: python -m pip install -r decomp_kit/requirements.txt pyflakes
+      - name: No undefined names
+        run: |
+          python -m pyflakes decomp_kit/x64match liftcore > pyflakes.txt || true
+          if grep -E "undefined name|import \*" pyflakes.txt; then exit 1; fi
+          python -u decomp_kit/tests/test_no_undefined_globals.py
       - name: liftcore
         run: python -m pip install pytest && python -m pytest -q liftcore/tests
       - name: Synthetic PE end to end (index, lift, diff_win64, SMT, mutation)

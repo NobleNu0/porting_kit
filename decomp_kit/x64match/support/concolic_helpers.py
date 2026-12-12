@@ -69,9 +69,13 @@ diff_win64_fast_v2 = diff_win64_fast
 diff_win64_fast_v1 = diff_win64_fast
 VERIFIED_STATUSES = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
-from x64match.support.abi import *
-from x64match.support.cfg_types import *
-from x64match.support.seeding import *
+from x64match.support.abi import (
+    get_deep_heap_ptr_base, get_guest_rsp_init, get_guest_stack_base, get_guest_stack_size, get_heap_base,
+    get_image_base, get_leaf_node_base, get_tls_rich_ptr_base, is_known_sandbox_or_pe_va,
+)
+from x64match.support.seeding import (
+    _effective_deref_args, materialize_icall_v2_case, materialize_v6_case,
+)
 
 
 # --- from phase5_v10_concolic.py:_shift_v10_heap ---
@@ -1163,5 +1167,3 @@ def _select_v9_cases(
 
 # --- from phase5_v12_concolic.py:_V11_TLS_RICH_BYTES ---
 _V11_TLS_RICH_BYTES = _build_v11_tls_rich_block()
-
-__all__ = ['annotations', 'Counter', 'defaultdict', 'deque', 'ProcessPoolExecutor', 'ThreadPoolExecutor', 'as_completed', 'dataclass', 'field', 'Path', 'Any', 'Callable', 'CS_ARCH_X86', 'CS_MODE_64', 'Cs', 'X86_OP_IMM', 'X86_OP_MEM', 'X86_OP_REG', 'X86_REG_GS', 'X86_REG_RIP', 'DEFAULT_MXCSR_OR', 'RUNTIME_INCLUDE_DIR', 'get_active_config', '_cfg_chkstk_rvas', 'get_default_db', 'get_sandbox_layout', 'StagedLedger', 'MutantSpec', 'generate_auto_mutants', 'MOCK_SLOT_STRIDE', 'PeContext', 'RelocatedCoff', 'Win64Double', 'Win64Float', 'Win64Mock', 'Win64MockV2', 'Win64Sandbox', 'Win64Vec4f', 'check_norm_asm_match', 'compile_win64_obj', 'diff_win64_fast', 'is_writable_rva', 'parse_and_relocate_coff', 'pe_func_sha256', 'rva_to_off', '_STUB_MEMCPY', '_STUB_MEMSET', '_get_pe_iat_map', '_get_pe_tls_index_rva', 'Win64SandboxV4', 'Win64SandboxV3', 'Win64RosettaSandboxV2', 'Win64RosettaSandbox', 'diff_win64_fast_v2', 'diff_win64_fast_v1', 'VERIFIED_STATUSES', '_shift_v10_heap', '_rebuild_mock', '_apply_v10_mk_overrides', '_apply_v10_asym_heap', '_starter_genomes_v10', '_extra_polish_candidates', '_pe_has_swisstable', '_build_v11_tls_rich_block', '_stack_fault_zero_target', '_apply_v11_deep_heap', '_extract_v11_deep_skip', '_rec_has_tls', '_extra_polish_candidates_v11', 'HEAP_SIZE', '_CS', '_SENTINEL_GPRS', '_ARG_GPR_4', '_CANON_JCC', '_SHIFT_OP', '_POPCNT_LUT', '_u64', '_u128', '_u256', '_f32_ftz', '_pack_f32_ftz', '_sext', '_norm_cc', '_mock_key', '_is_icall_rec', '_disasm_at', '_bv_msb', '_bv_parity8', '_collect_var_names', 'GUEST_RET_SENTINEL', '_out_ptrs_m1', '_OUT_FLOATS_M5', '_clear_sb_coff_tags', '_V9_PE_MEM_CACHE', '_get_pe_mem_meta', '_f64_ftz', '_pack_f64_ftz', '_cmp_float_cc', 'materialize_v9_case', 'PathEvent', 'SwitchEvent', '_starter_genomes', '_compute_v9_cov_target', '_select_v9_cases', '_V11_TLS_RICH_BYTES']

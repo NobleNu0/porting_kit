@@ -69,8 +69,25 @@ diff_win64_fast_v2 = diff_win64_fast
 diff_win64_fast_v1 = diff_win64_fast
 VERIFIED_STATUSES = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
-from x64match.support.abi import *
-from x64match.support.cfg_types import *
+from x64match.support.abi import (
+    _ARG_GPR_ORDER_4, CALLEE_SAVED_GPRS, CALLER_SAVED_GPRS, _CFG_COV_IF_RE, CMOVCC_MAP, COV_BYTES, _CTYPE_MAP,
+    _FLAGS_CLOBBERING_SIMD, _FLAGS_PRESERVING_EXACT, FMA_MNEMS, get_chkstk_rvas, get_cov_va, get_image_base,
+    GPR_TABLE, _IAT_WIN64_SIGS, ICALL_FNPTR_SLOT_BASE, _INT_KIND_TO_W, _is_writable_rva, JCC_MAP, _MASKMOV_MNEMS,
+    _NEG_CC, _pe_image_contains, _resolve_root_path, _SCALAR_COMPAT_F32_MNEMS, _SCALAR_COMPAT_F64_MNEMS,
+    SCALAR_F32_MNEMS, SCALAR_F64_MNEMS, _SCALAR_FALSE_DEP_OP1_MNEMS, SETCC_MAP, _sext64, SIMD_BINOP_PS_PD_MNEMS,
+    SINT_TYPES, _u64_lit, UINT_TYPES, V5_COV_BYTES, _V5_EXTRA_WRITE_ONLY_OP0, _v7_header_path, _V9_COMM_FP_REWRITES,
+    _V9_FMA3_RE, _v9_header_path, _V9_MAX_FRAME_BYTES, _V9_SCALAR_SD_WRITES, _V9_SCALAR_SS_WRITES,
+    _V9_VEC_REG_COPY_MNEMS, _V9_ZERO_IDIOM_MNEMS, VCMP_MNEM_TO_KIND, _VEX_SCALAR_UPPER_MERGE,
+    _VPINSR_EXTRACT_DEAD_HI_MNEMS, _vtable_slot_for_disp, _W_TO_INT_KIND, _WRITE_ONLY_OP0_2OP, _WRITE_ONLY_RAX_OPS,
+    XMM_TABLE, YMM_TABLE,
+)
+from x64match.support.cfg_types import (
+    BasicBlock, _BlockFlowState, _callee_returns_xmm0, _CfgPeProxy, _clone_flow_state, DagLiftedFunc,
+    inspect_callee_arity, inspect_callee_arity_v10, inspect_callee_arity_v11, inspect_callee_arity_v2,
+    inspect_callee_arity_v3, inspect_callee_arity_v5, inspect_callee_arity_v8, _join_xmm_w, LiftError,
+    _merge_flow_states, _merge_w_dicts, _merge_xmm_w_dicts, _peek_stk_off, _RetryEntryXmm, _RetryForceXmmCallee,
+    _RetrySelfSig, _state_sig,
+)
 
 
 # --- from phase5_cfg_lifter.py:_is_dead_vptest_flag_mut ---
@@ -10835,6 +10852,3 @@ class _V13Translator(_V11Translator):
                         str(sl): [int(m), int(w)] for sl, (m, w) in sorted(ic_masks.items())
                     }
         return df, lgs
-
-
-__all__ = ['resolve_chunk_src_path', 'annotations', 'Counter', 'defaultdict', 'deque', 'ProcessPoolExecutor', 'ThreadPoolExecutor', 'as_completed', 'dataclass', 'field', 'Path', 'Any', 'Callable', 'CS_ARCH_X86', 'CS_MODE_64', 'Cs', 'X86_OP_IMM', 'X86_OP_MEM', 'X86_OP_REG', 'X86_REG_GS', 'X86_REG_RIP', 'DEFAULT_MXCSR_OR', 'RUNTIME_INCLUDE_DIR', 'get_active_config', '_cfg_chkstk_rvas', 'get_default_db', 'get_sandbox_layout', 'StagedLedger', 'MutantSpec', 'generate_auto_mutants', 'MOCK_SLOT_STRIDE', 'PeContext', 'RelocatedCoff', 'Win64Double', 'Win64Float', 'Win64Mock', 'Win64MockV2', 'Win64Sandbox', 'Win64Vec4f', 'check_norm_asm_match', 'compile_win64_obj', 'diff_win64_fast', 'is_writable_rva', 'parse_and_relocate_coff', 'pe_func_sha256', 'rva_to_off', '_STUB_MEMCPY', '_STUB_MEMSET', '_get_pe_iat_map', '_get_pe_tls_index_rva', 'Win64SandboxV4', 'Win64SandboxV3', 'Win64RosettaSandboxV2', 'Win64RosettaSandbox', 'diff_win64_fast_v2', 'diff_win64_fast_v1', 'VERIFIED_STATUSES', '_is_dead_vptest_flag_mut', '_is_dead_tzcnt_flag_mut', 'check_v10_hygiene', '_collect_v10_exclusions', '_collect_v10_predirty_vas', '_rss_mb', '_merge_clobber_id', '_is_flags_preserving_mnem', '_expand_true_cc_facts', '_prune_same_flags_dead_edges_v13', '_filter_swisstable_dead_skip_empty_v13', '_render_v5_cpp', '_pack_compatible_chunks', '_strip_cpp_casts', '_split_top_cmp', '_is_equiv_guarded_zero_stk_if', '_is_equiv_boundary_mut', '_extract_func_mutants', '_extract_v8_mutants', '_build_v8_enriched_rec', '_disasm_insns_v9', '_extract_jtbl_disc_hint', '_extract_v9_mutants', '_build_v9_enriched_rec', '_V9_WORKER_CTX', '_get_v9_worker_ctx', '_DagTranslator', '_DummyOp', '_param_decl', 'render_dag_cpp', 'serialize_dag_spec', '_is_self_and_logic_flags', '_collect_external_excludes', '_LoopTranslator', '_CfgTranslator', '_V128Translator', '_V4Translator', '_V5Translator', '_IcallV2Translator', '_V8Translator', '_V9Translator', '_V10Translator', '_V11Translator', '_V13Translator']

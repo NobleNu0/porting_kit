@@ -69,8 +69,14 @@ diff_win64_fast_v2 = diff_win64_fast
 diff_win64_fast_v1 = diff_win64_fast
 VERIFIED_STATUSES = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
-from x64match.support.abi import *
-from x64match.support.cfg_types import *
+from x64match.support.abi import (
+    get_chkstk_rvas, get_heap_base, get_image_base, get_leaf_node_base, get_leaf_node_va, _get_mock_vtable_bytes,
+    get_mock_vtable_va, get_node_bases, get_node_vas, get_tls_block0_base, GPR_TABLE, ICALL_FNPTR_SLOT_BASE,
+    ICALL_MAX_SLOTS, _is_writable_rva, JCC_MAP, _stub_va,
+)
+from x64match.support.cfg_types import (
+    BasicBlock, DagLiftedFunc,
+)
 
 
 # --- from phase5_adaptive_seeder.py:_V5_SEED_CS ---
@@ -2432,6 +2438,3 @@ def materialize_v6_case(
 
     c_item["temp_writes"] = tw
     return c_item
-
-
-__all__ = ['annotations', 'Counter', 'defaultdict', 'deque', 'ProcessPoolExecutor', 'ThreadPoolExecutor', 'as_completed', 'dataclass', 'field', 'Path', 'Any', 'Callable', 'CS_ARCH_X86', 'CS_MODE_64', 'Cs', 'X86_OP_IMM', 'X86_OP_MEM', 'X86_OP_REG', 'X86_REG_GS', 'X86_REG_RIP', 'DEFAULT_MXCSR_OR', 'RUNTIME_INCLUDE_DIR', 'get_active_config', '_cfg_chkstk_rvas', 'get_default_db', 'get_sandbox_layout', 'StagedLedger', 'MutantSpec', 'generate_auto_mutants', 'MOCK_SLOT_STRIDE', 'PeContext', 'RelocatedCoff', 'Win64Double', 'Win64Float', 'Win64Mock', 'Win64MockV2', 'Win64Sandbox', 'Win64Vec4f', 'check_norm_asm_match', 'compile_win64_obj', 'diff_win64_fast', 'is_writable_rva', 'parse_and_relocate_coff', 'pe_func_sha256', 'rva_to_off', '_STUB_MEMCPY', '_STUB_MEMSET', '_get_pe_iat_map', '_get_pe_tls_index_rva', 'Win64SandboxV4', 'Win64SandboxV3', 'Win64RosettaSandboxV2', 'Win64RosettaSandbox', 'diff_win64_fast_v2', 'diff_win64_fast_v1', 'VERIFIED_STATUSES', '_V5_SEED_CS', '_VOLATILE_CANON_GPRS', '_GPR_LOAD_MNEMS', '_FP_MEM_MNEMS', '_HANDLE_MASK_CONSTS', '_NODE_PRE', '_ARG_SLOT_BASE', '_ARG_SLOT_STRIDE', '_ARG_MAX_POS', '_SIGNED_JCCS', '_FP_UCOMI_MNEMS', '_HD_F32', '_HD_F32_NEG', '_reg_canon_gpr', '_reg_width', '_mask_val', '_cmp_vals_for_imm', '_append_seed_vals', '_extract_hint_from_origin', 'extract_v5_seeds', '_pack_overlaid_windows', '_effective_deref_args', 'materialize_v5_case', '_clone_genome', '_IMD_PRESETS', 'materialize_icall_v2_case', '_VOLATILE_GPRS', '_clone_v6_genome', 'extract_v6_seeds', 'materialize_v6_case']

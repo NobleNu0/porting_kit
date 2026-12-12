@@ -1,8 +1,9 @@
 """Every global name a module's code refers to must exist once the module is imported.
 
-The x64match modules share helpers through star imports, which hides undefined names from static
-linters (pyflakes gives up on a module that uses `import *`). A missing name then only shows up as a
-NameError on the one code path that reaches it. This check walks the compiled code instead.
+The x64match modules used to share helpers through star imports, which hid undefined names from static
+linters; a missing name then only showed up as a NameError on the one code path that reached it. Their
+imports are explicit now and CI runs pyflakes too; this check walks the compiled code of the imported
+modules, so it also catches names a module expects another to have set at run time.
 """
 from __future__ import annotations
 

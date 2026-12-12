@@ -70,8 +70,13 @@ diff_win64_fast_v2 = diff_win64_fast
 diff_win64_fast_v1 = diff_win64_fast
 VERIFIED_STATUSES = ("diff_win64", "diff_win64_linked", "smt_bin_equiv")
 
-from x64match.support.abi import *
-from x64match.support.cfg_types import *
+from x64match.support.abi import (
+    _ARG_GPR_ORDER_4, _ARG_GPR_SET_4, CALLER_SAVED_GPRS, FMA_MNEMS, get_chkstk_rvas, get_guest_entry_rsp,
+    get_image_base, GPR_TABLE, _IAT_WIN64_SIGS, _INT_KIND_TO_W, is_pe_va, JCC_MAP, _resolve_iat_thunk,
+    _SCALAR_COMPAT_F32_MNEMS, _SCALAR_COMPAT_F64_MNEMS, SCALAR_F32_MNEMS, SCALAR_F64_MNEMS,
+    _SCALAR_FALSE_DEP_OP1_MNEMS, _V5_EXTRA_WRITE_ONLY_OP0, _V5_WRITE_FULL_GPR_MNEMS, _W_TO_INT_KIND,
+    _WRITE_ONLY_OP0_2OP, XMM_TABLE, YMM_TABLE,
+)
 _DAG_CALLER_SAVED_GPRS = CALLER_SAVED_GPRS
 
 
