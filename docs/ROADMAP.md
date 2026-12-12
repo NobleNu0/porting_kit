@@ -44,7 +44,7 @@ Done so far (phase 0):
    patches verified functions into it; a standalone (`--complete`) build maps none of it. A change may
    apply to one first, but must not break the other.
 4. **Nothing target-specific.** Addresses, names, counts and layouts come from `target.json` and the
-   index. Section 6 adds an automated check.
+   index. `tools/check_target_independence.py` checks part of this in CI (phase 5).
 
 Sizes below are relative: S is days, M is one to two weeks, L is several weeks.
 
@@ -581,12 +581,13 @@ loops without locked instructions. A decision on an ordered-access mode follows 
 
 - **Licence (done).** MIT, except `dx12_port_kit/rust/` (see Decisions).
 - **Credits (done).** `NOTICE` lists code kept under its own licence.
-- **Target-independence check (S).** A script, run in CI, that fails on address-shaped constants outside
-  tests, absolute user paths, and a deny-list of names kept outside the repository.
-- **Formats (S).** `docs/FORMATS.md` gains the override manifest, the rewrite-group manifest, the trace
-  format and `recovered_symbols.json`.
-- **Contributing guide (S).** How to run each test suite, and rule 2 above.
-- **Versioning (S).** Tags and a changelog, so a project can pin the kit.
+- **Target-independence check (done).** `tools/check_target_independence.py`, run by the CI job "Target
+  independence": absolute user paths, hex constants that look like addresses and are not in the reviewed
+  list `tools/known_constants.txt`, and names from a deny-list kept outside the repository (a CI secret).
+- **Formats (done).** `sysv_decomp_kit/docs/FORMATS.md` documents the override manifest (with rewrite
+  groups), recorded inputs, recovered symbols, callee summaries and de-obfuscation verdicts.
+- **Contributing guide (done).** `CONTRIBUTING.md`: every test suite, the ground rules, how to add a pass.
+- **Versioning (done).** Tags `vMAJOR.MINOR.PATCH` and `CHANGELOG.md`; `v0.1.0` is the first.
 
 ---
 

@@ -1,0 +1,30 @@
+# Changelog
+
+Versions are git tags (`vMAJOR.MINOR.PATCH`). Until 1.0, a minor version may change file formats and command
+lines; each such change is listed here, and formats are documented in `sysv_decomp_kit/docs/FORMATS.md`.
+
+## Unreleased
+
+## 0.1.0 (2026-12-12)
+
+First tagged version. Roadmap phases 1 to 3 and items 2.1 to 2.6 are done; see `docs/ROADMAP.md` for each
+item's status.
+
+### sysv_decomp_kit (`sysvmatch`)
+
+- Rewriting layer: override manifest with provenance, rewrite groups admitted whole with parity evidence
+  (`--allow-unproven-groups` for development), ABI adapters, linked verification, a parity harness and
+  recorded inputs (`fuse --record`).
+- Verified de-obfuscation: each shipped body is checked (identical object code, or differential execution);
+  a failing body keeps only the passes that still pass, or ships raw. Verdicts are cached by content.
+- A statement-level IR (exact round trip, def/use, control-flow graph, liveness) with the passes on it,
+  including stack slots as locals, dead stores, parameter recovery from callee summaries, field and vtable
+  slot names from recovered layouts, jump-table switches by index, and typed call arguments.
+- Symbol and type recovery from Itanium RTTI, vtables and strings (`recover_symbols`).
+- Standalone fusion on a Linux host (`fuse`), a generic-ELF guest data bundle, guest C++ exceptions and
+  `setjmp`/`longjmp` in the host, one return kind per function, named faults and live coverage.
+
+### Repository
+
+- MIT licence (except `dx12_port_kit/rust/`, GPL-3.0-or-later); Python 3.12 or newer.
+- CI for both kits, the Rust crates, the C++ host tests and the generators, and a target-independence check.

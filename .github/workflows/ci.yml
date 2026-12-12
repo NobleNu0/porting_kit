@@ -13,6 +13,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  target-independence:
+    name: Target independence
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: No user paths, unreviewed address constants or deny-listed names
+        env:
+          TARGET_DENYLIST: ${{ secrets.TARGET_DENYLIST }}  # kept out of the repository; empty skips that check
+        run: python tools/check_target_independence.py
+
   sysv-kit:
     name: sysv_decomp_kit (Python ${{ matrix.python }})
     runs-on: ubuntu-latest

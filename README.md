@@ -41,6 +41,8 @@ cmake --build build
 python3 -u tests/test_gen_link_artifacts.py
 ```
 
+`CONTRIBUTING.md` lists every suite and the rules for changes; `CHANGELOG.md` lists tagged versions.
+
 ## Roadmap
 
 [docs/ROADMAP.md](docs/ROADMAP.md) plans the stages after a verified lift: de-obfuscation that is proven per
