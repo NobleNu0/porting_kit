@@ -948,7 +948,11 @@ def run_verified_sweep(
     order_by: str = "size ASC, va ASC",
     min_kill: float = 0.85,
     va_file: Path | None = None,
+    coverage_file: Path | None = None,
 ) -> dict[str, Any]:
+    from sysvmatch.coverage import coverage_first, load_live_coverage
+
+    live_cov = load_live_coverage(coverage_file)
     ensure_runtime_pch()
     bin_sha = _sha256_file(_T.elf_path())
 
@@ -970,17 +974,19 @@ def run_verified_sweep(
                 ).fetchall()
             )
         targets.sort(key=lambda r: (r[1], r[0]))
-        if limit is not None:
-            targets = targets[: int(limit)]
     else:
         sql = (
             f"SELECT va, size, size_bucket, subsystem FROM functions "
             f"WHERE status = 'unverified' AND ({where}) ORDER BY {order_by}"
         )
-        if limit is not None:
+        if limit is not None and not live_cov:
             sql += f" LIMIT {int(limit)}"
         targets = conn.execute(sql).fetchall()
     conn.close()
+    # Functions a real run executed go first (sysvmatch.coverage), then the requested order.
+    targets = coverage_first(targets, lambda r: r[0], live_cov)
+    if limit is not None:
+        targets = targets[: int(limit)]
 
     total = len(targets)
     total_bytes = sum(r[1] for r in targets)
@@ -1113,6 +1119,8 @@ def main() -> None:
     ap.add_argument("--order-by", default="size ASC, va ASC")
     ap.add_argument("--min-kill", type=float, default=0.85)
     ap.add_argument("--va-file", default=None, help="Optional path with hex VAs to target regardless of status")
+    ap.add_argument("--coverage", default=None,
+                    help="live_coverage.json (sysvmatch.coverage merge): verify executed functions first")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -1136,6 +1144,7 @@ def main() -> None:
         order_by=args.order_by,
         min_kill=args.min_kill,
         va_file=va_file,
+        coverage_file=Path(args.coverage) if args.coverage else None,
     )
 
 

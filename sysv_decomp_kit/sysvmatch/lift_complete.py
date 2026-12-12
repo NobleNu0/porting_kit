@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from sysvmatch import target as _T
+from sysvmatch.coverage import coverage_first, load_live_coverage
 from sysvmatch.elf_obj import combine_cpp_units, compile_sysv_obj, ensure_runtime_pch, merge_cpp_group
 from sysvmatch.lifter import lift_function
 from sysvmatch.verify import _elf_va_to_off
@@ -115,6 +116,8 @@ def main() -> None:
     ap.add_argument("--per-shard", type=int, default=400)
     ap.add_argument("--probe", action="store_true", help="lift+compile and report only; emit nothing")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--coverage", default=None,
+                    help="live_coverage.json (sysvmatch.coverage merge): with --limit, lift executed functions first")
     args = ap.parse_args()
 
     vas = [int(s.split("#")[0].strip(), 16) for s in Path(args.va_file).read_text().splitlines() if s.split("#")[0].strip()]
@@ -122,6 +125,7 @@ def main() -> None:
     size_of = dict(conn.execute("SELECT va, size FROM functions"))
     conn.close()
     targets = sorted(((va, size_of[va]) for va in vas if va in size_of), key=lambda t: (t[1], t[0]))
+    targets = coverage_first(targets, lambda t: t[0], load_live_coverage(args.coverage))
     if args.limit:
         targets = targets[: args.limit]
     ensure_runtime_pch()

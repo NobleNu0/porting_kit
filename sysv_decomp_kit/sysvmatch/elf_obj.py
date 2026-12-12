@@ -128,7 +128,7 @@ def compile_sysv_obj(
     """Compile C++20 source into an ELF64 .o file."""
     tmp_dir_ctx = None
     if out_obj is None:
-        tmp_dir_ctx = tempfile.TemporaryDirectory(prefix="bbobj_")
+        tmp_dir_ctx = tempfile.TemporaryDirectory(prefix="svmobj_")
         tmp_dir = Path(tmp_dir_ctx.name)
         cpp_path = tmp_dir / "cand.cpp"
         obj_path = tmp_dir / "cand.o"
@@ -491,7 +491,7 @@ def link_relocatable_objs(obj_blobs: list[bytes]) -> tuple[bool, bytes, str]:
         return False, b"", "no input objs"
     if len(obj_blobs) == 1:
         return True, obj_blobs[0], ""
-    with tempfile.TemporaryDirectory(prefix="bbldr_") as td:
+    with tempfile.TemporaryDirectory(prefix="svmldr_") as td:
         td_p = Path(td)
         paths: list[str] = []
         for idx, blob in enumerate(obj_blobs):

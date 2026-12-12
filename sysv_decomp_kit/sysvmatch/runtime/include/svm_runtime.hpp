@@ -48,6 +48,23 @@ extern "C" uint32_t g_svm_win_teb_tls_offset;
 #define SVM_MUSTTAIL
 #endif
 
+// ---- Lift faults ----------------------------------------------------------------------------------------------
+// Where the original code would crash, or control reaches something the lift cannot follow, lifted code calls
+// SVM_LIFT_FAULT(kind, guest_va, value). By default that is __builtin_trap(), so the sandbox and plain builds
+// need no extra symbol. Corpus builds define SVM_NAMED_FAULTS and link the handler in svm_fault.hpp, which names
+// the fault and the guest address before aborting. Kinds are listed in docs/FORMATS.md ("Lift faults").
+inline constexpr uint32_t SVM_FAULT_TRAP_INSN = 1u;   // int3 / ud2 / int n in the original code
+inline constexpr uint32_t SVM_FAULT_SWITCH = 2u;      // jump-table target outside the recovered cases (value: rva)
+inline constexpr uint32_t SVM_FAULT_ALLOCA = 3u;      // dynamic stack allocation past the alloca zone (value: rsp)
+inline constexpr uint32_t SVM_FAULT_MISSING_FN = 4u;  // call to a guest function that has no C++ body
+inline constexpr uint32_t SVM_FAULT_NORETURN = 5u;    // reached a call the original never returns from
+#if defined(SVM_NAMED_FAULTS)
+extern "C" [[noreturn]] void svm_lift_fault(uint32_t kind, uint64_t guest_va, uint64_t value);
+#  define SVM_LIFT_FAULT(kind, guest_va, value) svm_lift_fault((kind), (guest_va), static_cast<uint64_t>(value))
+#else
+#  define SVM_LIFT_FAULT(kind, guest_va, value) __builtin_trap()
+#endif
+
 extern "C" uint8_t __svm_va_00000000[];
 
 namespace svm {

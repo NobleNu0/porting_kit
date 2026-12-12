@@ -30,6 +30,7 @@ from pathlib import Path
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RBP, X86_REG_RIP, X86_REG_RSP
 
+from sysvmatch import overrides as _overrides
 from sysvmatch import target as _T
 from sysvmatch.deobfuscate import _is_real_definition, _load_recovered_syms, deobfuscate_shard_cpp
 
@@ -214,7 +215,7 @@ def _reg_read_after_cfg(
                 return check_return
             ln = lines[k]
             st = ln.strip()
-            if ln.startswith("}") or st == "}" or st == "__builtin_trap();":
+            if ln.startswith("}") or st == "}" or st == "__builtin_trap();" or st.startswith("SVM_LIFT_FAULT("):
                 break
             if not st or _LBL_LINE_RE.match(ln):
                 k += 1
@@ -286,6 +287,7 @@ def build_cflags(
     march: str = "x86-64-v3",
     thinlto: bool = False,
     arch: str = "x86_64",
+    coverage: bool = False,
 ) -> list[str]:
     flags = [
         "-std=c++20",
@@ -296,10 +298,13 @@ def build_cflags(
         "-fno-rtti",
         "-fno-stack-protector",
         f"-DSVM_FIXED_IMAGE_BASE=0x{IMAGE_BASE:x}ULL",
+        "-DSVM_NAMED_FAULTS=1",
         "-Wall",
         "-Wextra",
         "-Werror",
     ]
+    if coverage:
+        flags.extend(COVERAGE_CFLAGS)
     if arch == "arm64":
         flags.extend([
             "--target=aarch64-pc-windows-msvc",
@@ -320,6 +325,12 @@ def build_cflags(
             flags.extend(["-flto=thin", "-fuse-ld=lld"])
     return flags
 
+
+# One coverage flag per lifted function; its PC-table entry is the function's own address (svm_coverage.hpp).
+# -fno-inline-functions keeps lifted functions out of line so each keeps its flag (runtime helpers are
+# always_inline and are still inlined).
+COVERAGE_CFLAGS: tuple[str, ...] = ("-fsanitize-coverage=func,inline-bool-flag,pc-table", "-fno-inline-functions")
+NO_COVERAGE_CFLAGS: tuple[str, ...] = ("-fno-sanitize-coverage=func,inline-bool-flag,pc-table",)
 
 _CFLAGS = build_cflags()
 
@@ -582,6 +593,7 @@ COMPLETE_SHARD_DIR_PREFIX = "complete_unverified"
 # example a re-lift made after a lifter fix. First definition wins, so these shadow the stale copy, and
 # the stale copy is removed during de-obfuscation (see strip_superseded_defs).
 COMPLETE_OVERRIDE_DIR = "complete_overrides"
+OVERRIDES_DIR = _overrides.OVERRIDES_DIR
 PIC_DUPS_DIR = "pic_dups"
 
 
@@ -597,7 +609,8 @@ def collect_shards(include_complete: bool = False) -> tuple[list[Path], list[Pat
     ABI-upgrade passes ahead of the stages they supersede); unlisted dirs follow alphabetically, then
     `complete_unverified*` (lifted_unverified tier, only with include_complete), then `pic_dups`
     (alias stubs for byte-identical PIC functions) last. With include_complete, `complete_overrides`
-    comes before everything else.
+    comes before everything else. `overrides/` is never listed here: its manifest decides what is admitted
+    (sysvmatch.overrides), and admitted bodies go before all of these.
     """
     root = shards_root()
     if not root.is_dir():
@@ -605,7 +618,7 @@ def collect_shards(include_complete: bool = False) -> tuple[list[Path], list[Pat
     prio = list(_T.get_target().shard_priority)
     all_dirs = [
         d for d in root.iterdir()
-        if d.is_dir() and (
+        if d.is_dir() and d.name != OVERRIDES_DIR and (
             include_complete
             or not (d.name.startswith(COMPLETE_SHARD_DIR_PREFIX) or d.name == COMPLETE_OVERRIDE_DIR)
         )
@@ -682,6 +695,7 @@ def compile_one(
     rebuild: bool,
     use_pch: bool = True,
     pch_path: Path = PCH_PATH,
+    extra_flags: tuple[str, ...] = (),
 ) -> None:
     if (
         not rebuild
@@ -691,7 +705,7 @@ def compile_one(
     ):
         return
     tmp_obj = obj_path.with_name(f"{obj_path.stem}.{os.getpid()}.tmp.obj")
-    cmd = [LLVM_CLANGXX, *_CFLAGS]
+    cmd = [LLVM_CLANGXX, *_CFLAGS, *extra_flags]
     if use_pch:
         cmd.extend(["-include-pch", _rel(pch_path)])
     cmd.extend([
@@ -878,6 +892,28 @@ def strip_superseded_defs(text: str, vas: frozenset[int]) -> tuple[str, int]:
 # With no original code mapped that address is PAGE_NOACCESS, so --complete builds rewrite it to the
 # native function pointer (the same pointer remap_code_relocs_direct writes into vtables/callbacks,
 # keeping code-vs-data function-pointer comparisons consistent).
+def strip_superseded_into(shards: list[Path], vas: frozenset[int], out_dir: Path) -> list[Path]:
+    """Without the de-obfuscation pass: copies of the shards that define a superseded VA, minus those bodies.
+
+    Override files keep their bodies. Returns the shard list to compile, in the same order."""
+    out: list[Path] = []
+    for sp in shards:
+        if sp.parent.name in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
+            out.append(sp)
+            continue
+        txt = sp.read_text("utf-8", errors="replace")
+        new_txt, n_drop = strip_superseded_defs(txt, vas)
+        if n_drop == 0:
+            out.append(sp)
+            continue
+        dp = out_dir / sp.parent.name / sp.name
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        if not dp.exists() or dp.read_text("utf-8", errors="replace") != new_txt:
+            dp.write_text(new_txt, encoding="utf-8")
+        out.append(dp)
+    return out
+
+
 _CODEPTR_RE = re.compile(r"static_cast<uint64_t>\(svm::va\(0x([0-9A-Fa-f]+)ULL\)\)")
 
 
@@ -933,7 +969,7 @@ def _deobfuscate_shard_task(task: tuple[str, str, bool]) -> tuple[dict[str, int]
     assert _DEOBF_SYMS is not None
     sym_map, struct_layouts = _DEOBF_SYMS
     raw_txt = src_p.read_text("utf-8", errors="replace")
-    if _DEOBF_SUPERSEDED_VAS and src_p.parent.name != COMPLETE_OVERRIDE_DIR:
+    if _DEOBF_SUPERSEDED_VAS and src_p.parent.name not in (COMPLETE_OVERRIDE_DIR, OVERRIDES_DIR):
         raw_txt, _n_dropped = strip_superseded_defs(raw_txt, _DEOBF_SUPERSEDED_VAS)
     n_widened = n_wskip = 0
     if _DEOBF_DEF_NSTK:
@@ -973,6 +1009,16 @@ def main() -> None:
     ap.set_defaults(deobfuscate=True)
     ap.add_argument("--exclude-file", default="")
     ap.add_argument(
+        "--allow-unproven-groups", action="store_true",
+        help="Hybrid builds: admit rewrite groups from shards/overrides/ whose members lack parity evidence "
+             "(development only; the build report marks them unverified).",
+    )
+    ap.add_argument(
+        "--coverage", action="store_true",
+        help="Instrument every lifted function with one coverage flag; the corpus writes the guest VAs that ran "
+             "to $SVM_COVERAGE_OUT (default svm_live_coverage.txt) at exit. Merge runs with sysvmatch.coverage.",
+    )
+    ap.add_argument(
         "--complete", action="store_true",
         help="Standalone corpus into <work_dir>/build_complete/: include shards/complete_unverified* "
              "(lifted_unverified tier), admit every lifted function into the dispatch table (no .text patch "
@@ -992,7 +1038,7 @@ def main() -> None:
     out_pch_path = out_build_dir / f"svm_runtime_{args.arch}.hpp.pch"
 
     global _CFLAGS
-    _CFLAGS = build_cflags(args.opt_level, args.march, args.thinlto, arch=args.arch)
+    _CFLAGS = build_cflags(args.opt_level, args.march, args.thinlto, arch=args.arch, coverage=args.coverage)
 
     excluded_vas: set[int] = set()
     if args.exclude_file:
@@ -1003,6 +1049,15 @@ def main() -> None:
 
     t0 = time.time()
     shards, pic_dups = collect_shards(include_complete=args.complete)
+    # Manifest-listed override bodies (re-lifts, rewrites) go first, so their definition wins; the bodies they
+    # replace are stripped from the other shards below.
+    override_adm = _overrides.admit(
+        _overrides.load_manifest(shards_root()), _overrides.load_ledger(_T.db_path()),
+        complete=args.complete, allow_unproven_groups=args.allow_unproven_groups,
+    )
+    shards = override_adm.files + shards
+    for ob, why in override_adm.rejected:
+        print(f"[win-dll] override 0x{ob.va:08x} ({ob.file.name}) not admitted: {why}", flush=True)
     if not shards:
         raise RuntimeError("No verified C++20 shards found")
 
@@ -1403,15 +1458,16 @@ def main() -> None:
 
     codeptr_vas: frozenset[int] = frozenset(table_sym_by_va) if args.complete else frozenset()
     codeptr_used: set[int] = set()
-    # --complete: bodies in the override dir replace same-VA bodies elsewhere (removed during de-obfuscation).
-    superseded_vas: frozenset[int] = frozenset()
+    # Admitted override bodies (and, in --complete, complete_overrides/) replace same-VA bodies elsewhere: the
+    # stale copies are stripped during de-obfuscation, or into <build>/decomp_stripped/ without it.
+    superseded_vas: frozenset[int] = override_adm.vas
     if args.complete:
-        superseded_vas = frozenset().union(*(
+        superseded_vas |= frozenset().union(*(
             shard_defined_vas(sp.read_text("utf-8", errors="replace")) for sp in shards if sp.parent.name == COMPLETE_OVERRIDE_DIR
         ))
-        if superseded_vas and not (args.deobfuscate and args.arch == "x86_64" and args.shard_limit <= 0):
-            raise SystemExit(f"{COMPLETE_OVERRIDE_DIR} needs the de-obfuscation pass (it removes the superseded bodies)")
-        print(f"[win-dll] complete overrides: {len(superseded_vas)} bodies supersede earlier copies")
+    if superseded_vas:
+        print(f"[win-dll] overrides: {len(superseded_vas)} bodies supersede earlier copies "
+              f"({len(override_adm.unproven)} admitted without evidence)", flush=True)
     # --complete: callers lifted before their callee's stack arity was known get widened call sites.
     def_nstk: dict[int, int] = (
         {va: n - 14 for va, (_s, _r, n) in def_sig_by_va.items() if n - 14 > 4} if args.complete else {}
@@ -1501,6 +1557,11 @@ def main() -> None:
             for dp in deobf_paths:
                 bridge_callees.update(int(hva, 16) for _rt, hva in CALLEE_RE.findall(dp.read_text("utf-8", errors="replace")))
             compile_shards = deobf_paths
+    if superseded_vas and compile_shards is shards:
+        compile_shards = strip_superseded_into(shards, superseded_vas, out_build_dir / "decomp_stripped")
+    overrides_report = override_adm.report()
+    (_T.reports_dir()).mkdir(parents=True, exist_ok=True)
+    (_T.reports_dir() / "overrides.json").write_text(json.dumps(overrides_report, indent=1) + "\n", encoding="utf-8")
 
     # 3. Generate minimal bridge file (pure C++20 SVM_MUSTTAIL thunks under --portable-bridges/--arch arm64, else x86_64 ASM)
     plt_map = load_plt_map()
@@ -1569,7 +1630,7 @@ def main() -> None:
                     pbridge_defs.extend([
                         f'extern "C" SVM_SYSV_ABI {br_rt} {name}({sig_params}) {{',
                         f"    {void_all}",
-                        "    __builtin_trap();",
+                        f"    svm_lift_fault(4u, 0x{cva:08x}ULL, 0);  // SVM_FAULT_MISSING_FN",
                         "}",
                     ])
                 else:
@@ -1644,6 +1705,7 @@ def main() -> None:
         corpus_agg["hook_direct_bridges"] = hook_direct_bridges
         corpus_agg["orig_image_bridges"] = orig_bridges
         corpus_agg["dispatch_entries"] = len(table_entries)
+        corpus_agg["overrides"] = overrides_report
         if args.complete:
             corpus_agg["complete_mode"] = True
             corpus_agg["complete_overrides"] = len(superseded_vas)
@@ -1687,6 +1749,10 @@ def main() -> None:
             "#include <cstdlib>",
             "#include <cstring>",
             "",
+            "#define SVM_FAULT_IMPLEMENTATION",
+            '#include "svm_fault.hpp"',
+            *(["#define SVM_COVERAGE_IMPLEMENTATION", '#include "svm_coverage.hpp"'] if args.coverage else []),
+            "",
             'extern "C" uint32_t g_svm_win_teb_tls_offset = 0;',
             f'extern "C" uint64_t g_svm_win_image_base = 0x{IMAGE_BASE:x}ULL;',
             f'extern "C" [[gnu::used]] void* g_svm_plt_dispatch[{n_plt}] = {{}};',
@@ -1695,7 +1761,7 @@ def main() -> None:
             f"static constexpr std::uint64_t kNativeHookRvas[{len(_NATIVE_HOOK_RVAS)}] = {{" +
             ", ".join(f"0x{va:08x}ULL" for va in _NATIVE_HOOK_RVAS) + "};",
             "",
-            "struct BbFuncTableEntry {",
+            "struct SvmFuncTableEntry {",
             "    std::uint64_t va;",
             "    std::uint32_t size;",
             "    std::uint32_t flags;",
@@ -1709,7 +1775,7 @@ def main() -> None:
         lines.extend([
             "}",
             "",
-            "static const BbFuncTableEntry kFuncTable[] = {",
+            "static const SvmFuncTableEntry kFuncTable[] = {",
         ])
         for va, sz, fl, sym in table_entries:
             lines.append(f"    {{0x{va:08x}ULL, {sz}u, {fl}u, reinterpret_cast<void*>(&{sym})}},")
@@ -1734,10 +1800,7 @@ def main() -> None:
                 'extern "C" [[noreturn]] __attribute__((sysv_abi)) void svm_missing_guest_fn(std::uint64_t rva) {',
                 "    using Handler = void (*)(std::uint64_t);",
                 "    if (g_svm_missing_guest_handler) reinterpret_cast<Handler>(g_svm_missing_guest_handler)(rva);",
-                '    std::fprintf(stderr, "[standalone] FATAL: guest function 0x%08llx has no C++20 body\\n",',
-                "                 static_cast<unsigned long long>(rva));",
-                "    std::fflush(stderr);",
-                "    std::abort();",
+                "    svm_lift_fault(4u, rva, 0);  // SVM_FAULT_MISSING_FN",
                 "}",
                 "",
             ])
@@ -1770,7 +1833,7 @@ def main() -> None:
             "    }",
             "}",
             "",
-            f'extern "C" {exp_attr}const BbFuncTableEntry* svm_get_func_table(std::size_t* count) {{',
+            f'extern "C" {exp_attr}const SvmFuncTableEntry* svm_get_func_table(std::size_t* count) {{',
             "    if (count) *count = sizeof(kFuncTable) / sizeof(kFuncTable[0]);",
             "    return kFuncTable;",
             "}",
@@ -1779,11 +1842,28 @@ def main() -> None:
             "    constexpr std::size_t n = sizeof(kFuncTable) / sizeof(kFuncTable[0]);",
             "    const auto* end = kFuncTable + n;",
             "    const auto* it = std::lower_bound(kFuncTable, end, rva,",
-            "        [](const BbFuncTableEntry& e, std::uint64_t v) { return e.va < v; });",
+            "        [](const SvmFuncTableEntry& e, std::uint64_t v) { return e.va < v; });",
             "    if (it != end && it->va == rva) return it->fn_ptr;",
             "    return nullptr;",
             "}",
         ])
+        if args.coverage:
+            lines.extend([
+                "",
+                f'extern "C" {exp_attr}bool svm_coverage_dump(const char* path) {{',
+                "    return svm::coverage::write_guest_vas(path, kFuncTable, sizeof(kFuncTable) / sizeof(kFuncTable[0]));",
+                "}",
+                "namespace {",
+                "struct CoverageAtExit {",
+                "    CoverageAtExit() {",
+                "        std::atexit([] {",
+                '            const char* out = std::getenv("SVM_COVERAGE_OUT");',
+                '            svm_coverage_dump(out && *out ? out : "svm_live_coverage.txt");',
+                "        });",
+                "    }",
+                "} g_coverage_at_exit;",
+                "}  // namespace",
+            ])
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     exp_cpp = out_build_dir / "decomp_dll_exports.cpp"
@@ -1830,7 +1910,11 @@ def main() -> None:
     objs = shard_objs + [pic_obj, exp_obj, bridge_obj]
 
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as ex:
-        futs = [ex.submit(compile_one, src, obj, args.rebuild, use_pch, out_pch_path) for src, obj, use_pch in jobs]
+        gen_flags = NO_COVERAGE_CFLAGS if args.coverage else ()
+        futs = [
+            ex.submit(compile_one, src, obj, args.rebuild, use_pch, out_pch_path, () if use_pch else gen_flags)
+            for src, obj, use_pch in jobs
+        ]
         done = 0
         for fut in as_completed(futs):
             fut.result()

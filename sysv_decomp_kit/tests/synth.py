@@ -1,0 +1,172 @@
+"""Source of the synthetic SysV ELF the tests build (no third-party binaries)."""
+
+SYNTH_C = r"""
+#include <stdint.h>
+#define API __attribute__((noinline, visibility("default")))
+
+API uint64_t add_mix(uint64_t a, uint64_t b) { return (a + 3 * b) ^ (a >> 7); }
+
+API int64_t clamp_i(int64_t x, int64_t lo, int64_t hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+API uint32_t popcount_loop(uint64_t v) {
+    uint32_t n = 0;
+    while (v) { n += (uint32_t)(v & 1u); v >>= 1; }
+    return n;
+}
+
+API int32_t dispatch(uint32_t op, int32_t a, int32_t b) {
+    switch (op) {
+        case 0: return a + b;
+        case 1: return a - b;
+        case 2: return a * b;
+        case 3: return a & b;
+        case 4: return a | b;
+        case 5: return a ^ b;
+        case 6: return a << (b & 7);
+        default: return -1;
+    }
+}
+
+API uint64_t sum_array(const uint32_t* p, uint64_t n) {
+    uint64_t s = 0;
+    for (uint64_t i = 0; i < n && i < 64; ++i) s += p[i];
+    return s;
+}
+
+API uint64_t caller(uint64_t a, uint64_t b) { return add_mix(a, b) + popcount_loop(a ^ b); }
+
+API double lerp(double a, double b, double t) { return a + (b - a) * t; }
+
+/* Dynamic alloca: the VLA makes the compiler emit `mov rsp, reg`, and the buffer is handed to a callee. */
+API uint64_t sum_buf(const uint64_t* p, uint64_t n) {
+    uint64_t s = 0;
+    for (uint64_t i = 0; i < n; ++i) s += p[i] * (i + 1);
+    return s;
+}
+
+API uint64_t vla_sum(uint64_t n, uint64_t seed) {
+    n = (n & 15) + 1;
+    uint64_t buf[n];
+    for (uint64_t i = 0; i < n; ++i) buf[i] = seed + i * 3;
+    return sum_buf(buf, n) ^ n;
+}
+
+/* Fault paths: a trap instruction, and a stack allocation larger than the lifted alloca zone. */
+API uint64_t trap_if(uint64_t x) {
+    if (x == 42) __builtin_trap();
+    return x * 7;
+}
+
+API uint64_t stack_hog(uint64_t n) {
+    volatile uint8_t buf[n];
+    buf[0] = 1;
+    buf[n - 1] = 2;
+    return buf[0] + buf[n - 1];
+}
+
+/* Hand-written control flow the C compiler will not reliably produce (see tests below). */
+__asm__(
+    ".intel_syntax noprefix\n"
+    ".text\n"
+
+    /* jt_tail(edi=op, rsi=obj, rdx=x): a jump-table switch whose arm 2 ends in a virtual tail call.
+       The indirect `jmp rax` there loads rax from memory; it is not a second table dispatch. */
+    ".globl jt_tail\n"
+    ".type jt_tail,@function\n"
+    "jt_tail:\n"
+    "    .cfi_startproc\n"
+    "    cmp edi, 3\n"
+    "    ja .Ljt_tail_def\n"
+    "    mov eax, edi\n"
+    "    lea rcx, [rip + .Ljt_tail_tab]\n"
+    "    movsxd rax, dword ptr [rcx + rax*4]\n"
+    "    add rax, rcx\n"
+    "    jmp rax\n"
+    ".Ljt_tail_0:\n"
+    "    lea rax, [rdx + 1]\n"
+    "    ret\n"
+    ".Ljt_tail_1:\n"
+    "    lea rax, [rdx + rdx*2]\n"
+    "    ret\n"
+    ".Ljt_tail_2:\n"
+    "    mov rax, qword ptr [rsi]\n"
+    "    mov rdi, rdx\n"
+    "    mov rax, qword ptr [rax + 16]\n"
+    "    jmp rax\n"
+    ".Ljt_tail_3:\n"
+    "    lea rax, [rdx - 7]\n"
+    "    ret\n"
+    ".Ljt_tail_def:\n"
+    "    xor eax, eax\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size jt_tail, .-jt_tail\n"
+
+    /* jt_hoisted(edi=a, esi=b, rdx=x): two switches whose table bases are loaded up front into
+       different registers, the way optimizing compilers hoist them. */
+    ".globl jt_hoisted\n"
+    ".type jt_hoisted,@function\n"
+    "jt_hoisted:\n"
+    "    .cfi_startproc\n"
+    "    lea r8, [rip + .Ljt_h_tab2]\n"
+    "    lea r9, [rip + .Ljt_h_tab1]\n"
+    "    cmp edi, 2\n"
+    "    ja .Ljt_h_def\n"
+    "    mov eax, edi\n"
+    "    movsxd rax, dword ptr [r9 + rax*4]\n"
+    "    add rax, r9\n"
+    "    jmp rax\n"
+    ".Ljt_h_a0:\n"
+    "    add rdx, 11\n"
+    "    jmp .Ljt_h_second\n"
+    ".Ljt_h_a1:\n"
+    "    add rdx, 23\n"
+    "    jmp .Ljt_h_second\n"
+    ".Ljt_h_a2:\n"
+    "    xor rdx, 0x55\n"
+    ".Ljt_h_second:\n"
+    "    cmp esi, 2\n"
+    "    ja .Ljt_h_def\n"
+    "    mov eax, esi\n"
+    "    movsxd rax, dword ptr [r8 + rax*4]\n"
+    "    add rax, r8\n"
+    "    jmp rax\n"
+    ".Ljt_h_b0:\n"
+    "    lea rax, [rdx + rdx]\n"
+    "    ret\n"
+    ".Ljt_h_b1:\n"
+    "    lea rax, [rdx + 5]\n"
+    "    ret\n"
+    ".Ljt_h_b2:\n"
+    "    mov rax, rdx\n"
+    "    not rax\n"
+    "    ret\n"
+    ".Ljt_h_def:\n"
+    "    mov rax, -1\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size jt_hoisted, .-jt_hoisted\n"
+
+    ".section .rodata\n"
+    ".p2align 2\n"
+    ".Ljt_tail_tab:\n"
+    "    .long .Ljt_tail_0 - .Ljt_tail_tab\n"
+    "    .long .Ljt_tail_1 - .Ljt_tail_tab\n"
+    "    .long .Ljt_tail_2 - .Ljt_tail_tab\n"
+    "    .long .Ljt_tail_3 - .Ljt_tail_tab\n"
+    ".Ljt_h_tab1:\n"
+    "    .long .Ljt_h_a0 - .Ljt_h_tab1\n"
+    "    .long .Ljt_h_a1 - .Ljt_h_tab1\n"
+    "    .long .Ljt_h_a2 - .Ljt_h_tab1\n"
+    ".Ljt_h_tab2:\n"
+    "    .long .Ljt_h_b0 - .Ljt_h_tab2\n"
+    "    .long .Ljt_h_b1 - .Ljt_h_tab2\n"
+    "    .long .Ljt_h_b2 - .Ljt_h_tab2\n"
+    ".text\n"
+    ".att_syntax prefix\n"
+);
+"""

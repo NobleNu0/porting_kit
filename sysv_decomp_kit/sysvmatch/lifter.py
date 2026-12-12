@@ -1464,7 +1464,7 @@ def lift_function(
                 emit("/* int 0x41 */ (void)0;")
                 continue
             if mn in ("int3", "ud2", "int"):
-                emit("__builtin_trap();")
+                emit(f"SVM_LIFT_FAULT(SVM_FAULT_TRAP_INSN, 0x{insn.address:08x}ULL, 0);")
                 continue
             if mn == "pushfq":
                 emit(
@@ -1511,7 +1511,7 @@ def lift_function(
                     for tva in sorted(set(targets)):
                         used_labels.add(tva)
                         emit(f"    case 0x{tva:08X}ULL: goto L_{tva:08x};")
-                    emit("    default: __builtin_trap();")
+                    emit(f"    default: SVM_LIFT_FAULT(SVM_FAULT_SWITCH, 0x{insn.address:08x}ULL, {t_expr} - svm::va(0));")
                     emit("}")
                 elif ops[0].type == X86_OP_IMM:
                     tgt = ops[0].imm
@@ -1629,7 +1629,8 @@ def lift_function(
                 val_e, sz = read_op_u(insn, ops[1], ops[0].size)
                 emit(write_op_u(insn, ops[0], val_e, sz))
                 if dyn_rsp and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_RSP:
-                    emit(f"if (rsp < reinterpret_cast<uint64_t>(stk_zone) + {_ALLOCA_GUARD}ULL) __builtin_trap(); // alloca > zone")
+                    emit(f"if (rsp < reinterpret_cast<uint64_t>(stk_zone) + {_ALLOCA_GUARD}ULL) "
+                         f"SVM_LIFT_FAULT(SVM_FAULT_ALLOCA, 0x{insn.address:08x}ULL, rsp); // alloca > zone")
                 continue
             if mn == "movzx":
                 val_e, _ = read_op_u(insn, ops[1], ops[1].size)
@@ -2978,8 +2979,8 @@ def lift_function(
     if tail.startswith("L_") and tail.endswith(":;") and int(tail[2:10], 16) in elide_addrs:
         # A live branch lands on an elided noreturn call (e.g. __stack_chk_fail at the very end of the
         # function): reaching it means the original aborts, so trap instead of falling off the end.
-        final_body.append("    __builtin_trap();")
-    elif tail.endswith(":;") or not (last_non_label.startswith("return ") or last_non_label == "__builtin_trap();"):
+        final_body.append(f"    SVM_LIFT_FAULT(SVM_FAULT_NORETURN, 0x{va:08x}ULL, 0);")
+    elif tail.endswith(":;") or not (last_non_label.startswith("return ") or last_non_label.startswith("SVM_LIFT_FAULT(")):
         final_body.append("    " + _ret_stmt_expr())
 
     hdr = ['#include "svm_runtime.hpp"', ""]

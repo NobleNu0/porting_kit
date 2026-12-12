@@ -317,36 +317,133 @@ private:
 
 }  // namespace svm::standalone
 
-// ---- Optional Win32 diagnostics -------------------------------------------------------------------------------
+// ---- Optional fault diagnostics ------------------------------------------------------------------------------
 // With the guest .text no-access, an escaped guest code pointer (an unremapped relocation, or a function address
-// materialized by `lea` that the corpus build did not rewrite) dies with an anonymous access violation. This
-// first-chance handler names the guest RVA and the native return address, then lets the fault propagate.
+// materialized by `lea` that the corpus build did not rewrite) dies with an anonymous access violation, and a
+// trap in a build without named faults (SVM_LIFT_FAULT) dies without a guest address. These handlers print the
+// faulting address (as a guest RVA when it falls inside the guest image), then the stack words that point into
+// the host's own code, as link-time addresses (`native - host_bias`), so a frame that smashed its own return
+// address can still be traced. `sysvmatch.symbolize` maps both kinds of address back to functions and shards.
+// The handler runs once and then lets the fault take its default course.
+//
+//   install_fault_reporter(img, host_code_lo, host_code_hi, host_bias)
+//
+// Define SVM_STANDALONE_DIAGNOSTICS (Linux) or SVM_STANDALONE_WIN32_DIAGNOSTICS (Windows) before including.
+#if (defined(SVM_STANDALONE_DIAGNOSTICS) && defined(__linux__)) || \
+    (defined(_WIN32) && defined(SVM_STANDALONE_WIN32_DIAGNOSTICS))
+#  include <cinttypes>
+#  include <cstdio>
+namespace svm::standalone::diag {
+inline std::uint64_t g_guest_lo = 0, g_guest_hi = 0, g_text_hi = 0;
+inline std::uint64_t g_host_lo = 0, g_host_hi = 0, g_host_bias = 0;
+inline constexpr int kStackWords = 256;
+
+inline void report(const char* what, std::uint64_t pc, std::uint64_t fault_addr, std::uint64_t sp) {
+    std::fprintf(stderr, "[standalone] FATAL: %s at pc 0x%016" PRIx64, what, pc);
+    if (pc >= g_guest_lo && pc < g_guest_hi)
+        std::fprintf(stderr, " (guest rva 0x%08" PRIx64 "%s)", pc - g_guest_lo, pc - g_guest_lo < g_text_hi ? ", unmapped .text" : "");
+    else if (pc >= g_host_lo && pc < g_host_hi)
+        std::fprintf(stderr, " (native 0x%016" PRIx64 ")", pc - g_host_bias);
+    if (fault_addr) {
+        std::fprintf(stderr, ", address 0x%016" PRIx64, fault_addr);
+        if (fault_addr >= g_guest_lo && fault_addr < g_guest_hi)
+            std::fprintf(stderr, " (guest rva 0x%08" PRIx64 ")", fault_addr - g_guest_lo);
+    }
+    std::fprintf(stderr, "\n");
+    for (int i = 0; sp && i < kStackWords; ++i) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, reinterpret_cast<const void*>(sp + 8u * static_cast<std::uint64_t>(i)), sizeof(w));
+        if (w >= g_host_lo && w < g_host_hi)
+            std::fprintf(stderr, "[standalone] stack +0x%03x: native 0x%016" PRIx64 "\n", 8 * i, w - g_host_bias);
+    }
+    std::fflush(stderr);
+}
+
+inline void set_ranges(const StandaloneImage& img, std::uint64_t host_lo, std::uint64_t host_hi, std::uint64_t bias) {
+    g_guest_lo = img.image_base();
+    g_guest_hi = img.image_base() + img.header().mapped_size;
+    g_text_hi = img.header().code_end_va;
+    g_host_lo = host_lo;
+    g_host_hi = host_hi;
+    g_host_bias = bias;
+}
+}  // namespace svm::standalone::diag
+#endif
+
+#if defined(SVM_STANDALONE_DIAGNOSTICS) && defined(__linux__)
+#  include <csignal>
+#  include <ucontext.h>
+namespace svm::standalone {
+inline void fault_signal_handler(int sig, siginfo_t* si, void* uc_void) {
+    auto* uc = static_cast<ucontext_t*>(uc_void);
+#  if defined(__x86_64__)
+    const auto pc = static_cast<std::uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+    const auto sp = static_cast<std::uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+#  elif defined(__aarch64__)
+    const auto pc = static_cast<std::uint64_t>(uc->uc_mcontext.pc);
+    const auto sp = static_cast<std::uint64_t>(uc->uc_mcontext.sp);
+#  else
+    const std::uint64_t pc = 0, sp = 0;
+#  endif
+    const char* what = sig == SIGSEGV ? "access violation" : sig == SIGBUS ? "bus error"
+                     : sig == SIGILL ? "illegal instruction (trap)" : sig == SIGTRAP ? "breakpoint" : "signal";
+    const bool has_addr = sig == SIGSEGV || sig == SIGBUS;
+    diag::report(what, pc, has_addr ? reinterpret_cast<std::uint64_t>(si->si_addr) : 0u, sp);
+}
+/// Report the first SIGSEGV/SIGBUS/SIGILL/SIGTRAP, then let it take its default action.
+inline bool install_fault_reporter(const StandaloneImage& img, std::uint64_t host_lo, std::uint64_t host_hi,
+                                   std::uint64_t host_bias) {
+    diag::set_ranges(img, host_lo, host_hi, host_bias);
+    static std::uint8_t alt_stack[64 * 1024];
+    stack_t ss{};
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    if (sigaltstack(&ss, nullptr) != 0) return false;
+    struct sigaction sa{};
+    sa.sa_sigaction = &fault_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGTRAP})
+        if (sigaction(sig, &sa, nullptr) != 0) return false;
+    return true;
+}
+}  // namespace svm::standalone
+#endif
+
 #if defined(_WIN32) && defined(SVM_STANDALONE_WIN32_DIAGNOSTICS)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
-#  include <cinttypes>
-#  include <cstdio>
 namespace svm::standalone {
-inline std::uint64_t g_text_lo = 0, g_text_hi = 0, g_text_base = 0;
-inline LONG CALLBACK guest_text_exec_veh(EXCEPTION_POINTERS* ep) {
+inline LONG CALLBACK fault_veh(EXCEPTION_POINTERS* ep) {
+    static volatile LONG reported = 0;
     const EXCEPTION_RECORD* er = ep->ExceptionRecord;
-    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2u) return EXCEPTION_CONTINUE_SEARCH;
-    const auto pc = reinterpret_cast<std::uint64_t>(er->ExceptionAddress);
-    if (er->ExceptionInformation[0] != 8u || pc < g_text_lo || pc >= g_text_hi) return EXCEPTION_CONTINUE_SEARCH;
-    std::uint64_t ret = 0;
-    std::memcpy(&ret, reinterpret_cast<const void*>(ep->ContextRecord->Rsp), sizeof(ret));
-    std::fprintf(stderr, "[standalone] FATAL: executed unmapped guest .text at rva 0x%08" PRIx64
-                         " (native return address 0x%016" PRIx64 ")\n", pc - g_text_base, ret);
-    std::fflush(stderr);
+    const char* what = nullptr;
+    std::uint64_t addr = 0;
+    switch (er->ExceptionCode) {
+        case EXCEPTION_ACCESS_VIOLATION:
+            what = "access violation";
+            if (er->NumberParameters >= 2u) addr = static_cast<std::uint64_t>(er->ExceptionInformation[1]);
+            break;
+        case EXCEPTION_ILLEGAL_INSTRUCTION: what = "illegal instruction (trap)"; break;
+        case EXCEPTION_BREAKPOINT: what = "breakpoint"; break;
+        default: return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (InterlockedExchange(&reported, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;
+    diag::report(what, reinterpret_cast<std::uint64_t>(er->ExceptionAddress), addr,
+                 static_cast<std::uint64_t>(ep->ContextRecord->Rsp));
     return EXCEPTION_CONTINUE_SEARCH;
 }
 /// Returns the handler cookie for RemoveVectoredExceptionHandler.
+inline void* install_fault_reporter(const StandaloneImage& img, std::uint64_t host_lo, std::uint64_t host_hi,
+                                    std::uint64_t host_bias) {
+    diag::set_ranges(img, host_lo, host_hi, host_bias);
+    return AddVectoredExceptionHandler(1u, &fault_veh);
+}
+/// Earlier name: reports only execution of unmapped guest .text, without a host range.
 inline void* install_guest_text_exec_reporter(const StandaloneImage& img) {
-    g_text_base = g_text_lo = img.image_base();
-    g_text_hi = img.image_base() + img.header().code_end_va;
-    return AddVectoredExceptionHandler(1u, &guest_text_exec_veh);
+    return install_fault_reporter(img, 0u, 0u, 0u);
 }
 }  // namespace svm::standalone
 #endif

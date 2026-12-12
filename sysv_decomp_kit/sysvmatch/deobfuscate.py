@@ -31,8 +31,8 @@ _GOTO_RE = re.compile(r"^\s*goto\s+(L_[0-9a-fA-F]+);\s*$")
 _LABEL_RE = re.compile(r"^\s*(L_[0-9a-fA-F]+):;?\s*$")
 _FUNC_HDR_RE = re.compile(r'extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+svm_va_([0-9a-fA-F]{8})\s*\(')
 _EXTERN_CALLEE_DECL_RE = re.compile(r'^extern\s+"C"\s+(?:SVM_SYSV_ABI\s+)?([A-Za-z0-9_:]+)\s+__svm_va_([0-9a-fA-F]{8})\s*\(([^)]*)\)(?:\s*__attribute__\(\([^)]*\)\))?\s*;\s*$')
-_IMPURE_CALL_RE = re.compile(r"(?:__svm_va_|svm_va_|reinterpret_cast<|svm::atomic_|svm::wr|asm\b|__builtin_trap|\+\+|--)")
-_PASS2B_SIDE_EFFECT_RE = re.compile(r"(?:__svm_va_|svm_va_|reinterpret_cast<|svm::atomic_|svm::wr|svm::rd|asm\b|__builtin_trap|\+\+|--)")
+_IMPURE_CALL_RE = re.compile(r"(?:__svm_va_|svm_va_|reinterpret_cast<|svm::atomic_|svm::wr|asm\b|__builtin_trap|SVM_LIFT_FAULT|\+\+|--)")
+_PASS2B_SIDE_EFFECT_RE = re.compile(r"(?:__svm_va_|svm_va_|reinterpret_cast<|svm::atomic_|svm::wr|svm::rd|asm\b|__builtin_trap|SVM_LIFT_FAULT|\+\+|--)")
 _BARRIER_RE = re.compile(r"\b(?:if|else|switch|case|default|goto|return|for|while|do|0x202ULL)\b")
 _SINGLE_FLAG_STMT_RE = re.compile(r"(fl_(?:cf|zf|sf|of|pf))\s*=\s*([^;{}]+);")
 
@@ -420,7 +420,7 @@ def deobfuscate_function_cpp(
             if not s or s.startswith("//") or _LABEL_RE.match(lines[k]):
                 k += 1
                 continue
-            if s.startswith("return") or s == "__builtin_trap();":
+            if s.startswith("return") or s == "__builtin_trap();" or s.startswith("SVM_LIFT_FAULT("):
                 return True
             # Full flag-block overwrite (`emit_flags_*`) before any flag read
             if _fl_sub_hdr_re.match(lines[k]) or _fl_logic_hdr_re.match(lines[k]):
@@ -462,7 +462,7 @@ def deobfuscate_function_cpp(
                 blk_lines = lines[fi : end_f + 1]
                 blk_body = "\n".join(blk_lines)
                 # Ensure purely flag computation inside block (no writes, calls, traps, increments)
-                if not re.search(r"(?:__svm_va_|svm_va_|reinterpret_cast<|svm::atomic_|svm::wr|asm\b|__builtin_trap|\+\+|--|\brax\s*=|\br[bcds]x\s*=|\br[sd]i\s*=|\br[bs]p\s*=|\br(?:[89]|1[0-5])\s*=)", blk_body):
+                if not re.search(r"(?:__svm_va_|svm_va_|reinterpret_cast<|svm::atomic_|svm::wr|asm\b|__builtin_trap|SVM_LIFT_FAULT|\+\+|--|\brax\s*=|\br[bcds]x\s*=|\br[sd]i\s*=|\br[bs]p\s*=|\br(?:[89]|1[0-5])\s*=)", blk_body):
                     m_if = _fl_if_open_re.match(lines[end_f + 1])
                     if m_if:
                         ind_if, cond_if, tail_if, tgt_lbl = m_if.group(1), m_if.group(2).strip(), m_if.group(3), m_if.group(4)

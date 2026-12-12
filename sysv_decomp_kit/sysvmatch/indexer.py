@@ -50,7 +50,9 @@ CREATE TABLE vtable_slots (vtable_va INTEGER NOT NULL, slot_index INTEGER NOT NU
 CREATE TABLE verification_ledger (
     va INTEGER PRIMARY KEY, func_name TEXT NOT NULL, tier TEXT NOT NULL, status TEXT NOT NULL,
     src_file TEXT NOT NULL, src_sha256 TEXT NOT NULL, bin_sha256 TEXT NOT NULL, compiler_flags TEXT NOT NULL,
-    max_ulp INTEGER NOT NULL, kill_rate REAL NOT NULL, test_count INTEGER NOT NULL, verified_at TEXT NOT NULL
+    max_ulp INTEGER NOT NULL, kill_rate REAL NOT NULL, test_count INTEGER NOT NULL, verified_at TEXT NOT NULL,
+    body_kind TEXT NOT NULL DEFAULT 'lifted', evidence TEXT NOT NULL DEFAULT '', reference TEXT NOT NULL DEFAULT 'original',
+    rewrite_group TEXT NOT NULL DEFAULT ''
 );
 """
 

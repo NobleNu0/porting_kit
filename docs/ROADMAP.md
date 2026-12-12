@@ -18,7 +18,7 @@ any target; nothing here depends on a particular binary.
 | Completeness lift (`lifted_unverified`) | no | yes (`lift_complete`) |
 | CFG audit against the binary | no | yes (`audit_lifter`) |
 | De-obfuscation | no | yes, checked on a sample only |
-| Override bodies | no | yes, `--complete` builds only |
+| Override bodies | no | yes, manifest with evidence, both build modes |
 | Rewritten (hand-written) bodies | no | no |
 | Corpus fusion, standalone image | link artifacts only (`dx12_port_kit`) | yes (`build_corpus`, `extract_guest_data`) |
 | Runs in CI | yes | yes |
@@ -65,12 +65,15 @@ Extend `verification_ledger` (both kits) with:
 | Column | Values |
 |---|---|
 | `body_kind` | `lifted`, `deobfuscated`, `rewritten` |
-| `evidence` | `diff_sysv`, `diff_sysv_linked`, `smt_bin_equiv`, `obj_identical`, `parity_recorded`, `none` |
+| `evidence` | `diff_sysv`, `diff_sysv_linked`, `smt_bin_equiv`, `obj_identical`, `parity`, `parity_recorded`, `none` |
 | `reference` | what the body was compared with: `original` or the SHA-256 of the body it replaced |
-| `group` | rewrite group name, empty for single functions |
+| `rewrite_group` | rewrite group name, empty for single functions |
 
 `body_kind` and `evidence` are independent. A lifted body can be unverified; a rewritten body can be
 proven against the original. `progress` reports the matrix.
+
+**Status: done in `sysvmatch`** (`ledger.ensure_ledger_schema` migrates older databases; `sysvmatch.progress`).
+The PE kit gets the same columns with the shared ledger (phase 4, step 1).
 
 ### 1.2 Override manifest (S)
 
@@ -85,6 +88,10 @@ Replace the implicit directory convention with `shards/overrides/overrides.json`
 - A hybrid build admits an override only when its ledger evidence is a verified tier. `--complete`
   admits all of them and lists the unverified ones in the risk report.
 - `complete_overrides/` keeps working as shorthand for `kind: relift`.
+
+**Status: done** (`sysvmatch.overrides`). A body counts as proven only when the ledger row's `src_sha256` is the
+hash of the override file itself. Without the de-obfuscation pass, superseded bodies are stripped into
+`<build>/decomp_stripped/`. The build writes `reports/overrides.json`.
 
 ### 1.3 Rewrite groups (M)
 
@@ -254,6 +261,10 @@ first, what a fault report means.
 - `batch_runner` and `lift_complete` accept that file to order their queues: executed and unverified
   first.
 
+**Status: done.** The PC table holds each function's own address, so the runtime maps flags to guest VAs through
+the dispatch table and writes VAs directly (`svm_coverage.hpp`); no symbolizer is needed. `-fno-inline-functions`
+keeps lifted functions out of line so each keeps its flag.
+
 ### 3.2 One return kind per function (M)
 
 A caller and a callee that disagree on the return kind (`i64`, `xmm`, `xmm2`, `i128`) are the largest
@@ -274,6 +285,10 @@ class in the `--complete` risk ledger.
 - The standalone diagnostics handler also logs breakpoints, and lists stack words that point into the
   host image, which still works when a frame has smashed its own return address.
 - `sysvmatch.symbolize` turns a fault log plus the linker map into guest VA and shard path.
+
+**Status: done.** `SVM_LIFT_FAULT` is `__builtin_trap()` unless `SVM_NAMED_FAULTS` is defined, so the sandbox and
+third-party hosts need no extra symbol. Trap instructions and no-return tails are named too. The fault reporter
+now exists for Linux as well as Windows.
 
 ### 3.4 Exceptions and non-local jumps (L)
 
