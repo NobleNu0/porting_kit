@@ -45,6 +45,9 @@ INC_RE = re.compile(r"(\+\+|--)\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*(\+\+|--)")
 TERMINAL_EXPR_RE = re.compile(r"^(?:SVM_LIFT_FAULT\(|__builtin_trap\(|__builtin_unreachable\()")
 FLAGS = ("fl_cf", "fl_zf", "fl_sf", "fl_of", "fl_pf")
 MEM = "mem"
+# The lifter's machine state: always variables, declared or not (a hand-written body may omit the prologue).
+MACHINE_STATE = frozenset({"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
+                           "r13", "r14", "r15", "ymm", "stk", "fl_df", *FLAGS})
 
 
 # ---- lexical helpers -------------------------------------------------------------------------------------------
@@ -497,10 +500,12 @@ class Function:
     @property
     def locals(self) -> frozenset[str]:
         if self._locals is None:
-            names = set(self.params)
+            names = set(self.params) | MACHINE_STATE
             for n in self.walk():
                 if n.kind == "decl":
                     names |= decl_names(n.a["text"])
+                elif n.kind == "assign":
+                    names.add(_base(n.a["dst"]))
             self._locals = frozenset(names)
         return self._locals
 

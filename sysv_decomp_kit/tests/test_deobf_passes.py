@@ -209,7 +209,8 @@ def test_pass_versions_key_the_cache(monkeypatch):
     from sysvmatch import deobfuscate as d
 
     before = d.pass_set_version()
+    old = next(p.version for p in d.PASSES if p.name == "cast_cleanup")
     bumped = tuple(dataclasses.replace(p, version=p.version + 1) if p.name == "cast_cleanup" else p for p in d.PASSES)
     monkeypatch.setattr(d, "PASSES", bumped)
-    assert d.pass_set_version() != before and "cast_cleanup@2" in d.pass_set_version()
+    assert d.pass_set_version() != before and f"cast_cleanup@{old + 1}" in d.pass_set_version()
     assert "cast_cleanup" not in d.pass_set_version(frozenset({"cast_cleanup"}))

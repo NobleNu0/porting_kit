@@ -294,6 +294,23 @@ Regular expressions over C++ text are the reason passes are hard to write and ea
   time; (3) delete the text passes.
 - The IR is the prerequisite for sharing passes with the PE kit (phase 4).
 
+**Status: done** (`sysvmatch.ir`, `sysvmatch.ir_passes`). The IR has labels, gotos, branches, assignments,
+stores, calls, declarations, blocks, ifs, do-whiles, switches and the lifter's multi-statement lines. It gives
+defs and uses over the function's locals and memory, label references, a CFG over the top-level statements, and
+liveness. A node keeps its exact source, so print(parse(text)) == text for every lifted function in the synthetic
+corpora and its de-obfuscated version (`tests/test_ir.py`). The lifter tags every line with the instruction that
+emitted it (`LiftResult.ir`). All sixteen passes run on one parse and print once; the text passes are deleted.
+Flag elimination now uses liveness over the whole function instead of straight-line runs, and condition fusion
+checks liveness on both exits. On the synthetic corpora this removes 750 dead flag writes instead of 77, fuses
+17 conditions instead of 2 and structures 8 loops instead of 4, for output 15% smaller than the text passes'.
+Both gate tiers still report no `fail` or `unproven` body, with the same quarantines as before.
+
+Not covered: the shard driver still rewrites declarations outside function bodies line by line (direct callee
+fusion, `returns_twice`); passes that rewrite inside one expression (cast and offset cleanup, callee renaming)
+still use regular expressions on that expression's text; about 2% of statements stay `raw` (zeroing loops, EH
+call wrappers, cmov one-liners) and are treated as touching everything. The shard text stays the storage format:
+the IR is parsed from it, so lifter provenance is there only when lifting in process.
+
 ### 2.5 Passes that lead toward rewriting (M each, in this order)
 
 1. **Stack-slot promotion.** Simulated stack slots whose address does not escape become named locals.

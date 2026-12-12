@@ -92,8 +92,8 @@ def _corrupt_cast_cleanup(monkeypatch, target_va):
 
     real = d.deobfuscate_function_cpp
 
-    def broken(cpp, va=None, sym_map=None, struct_layouts=None, disabled=frozenset(), applied=None):
-        out, st = real(cpp, va=va, sym_map=sym_map, struct_layouts=struct_layouts, disabled=disabled, applied=applied)
+    def broken(cpp, va=None, sym_map=None, struct_layouts=None, disabled=frozenset(), applied=None, **kw):
+        out, st = real(cpp, va=va, sym_map=sym_map, struct_layouts=struct_layouts, disabled=disabled, applied=applied, **kw)
         if va == target_va and "cast_cleanup" not in disabled and "8ULL)" in out:
             out = out.replace("* 8ULL)", "* 9ULL)")
             if applied is not None and "cast_cleanup" not in applied:
